@@ -230,11 +230,13 @@ jobs:
             $msg = (($err + '----- last lines -----' + $tail) | ForEach-Object { $_.Substring(0, [Math]::Min(300, $_.Length)) -replace '%','%25' }) -join '%0A'
             Write-Host "::error title=$($f.Name)::$msg"
           }
-          $cli = "dist/PDF-ERA/era-cli.exe"
+          # Run the build-tree copy: its PDB sits next to it, so the crash handler prints symbol names.
+          $cli = "build/Release/era-cli.exe"
+          $env:ERA_TRACE = "1"
           if (Test-Path $cli) {
             & $cli info tests/data/sample.pdf *> logs/probe.txt
             $code = $LASTEXITCODE
-            $out = (Get-Content logs/probe.txt -ErrorAction SilentlyContinue | Select-Object -First 20) -join '%0A'
+            $out = (Get-Content logs/probe.txt -ErrorAction SilentlyContinue | Select-Object -First 60 | ForEach-Object { $_ -replace '%','%25' }) -join '%0A'
             Write-Host ("::error title=era-cli probe::exit code $code (0x{0:X8})%0A$out" -f $code)
           }
           Write-Host "::error title=dist files::$((Get-ChildItem dist/PDF-ERA -Name | Select-Object -First 60) -join ', ')"

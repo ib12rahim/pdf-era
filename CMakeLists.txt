@@ -65,7 +65,7 @@ if(MSVC)
     target_link_options(pdf-era PRIVATE /guard:cf /DYNAMICBASE /HIGHENTROPYVA /NXCOMPAT /CETCOMPAT
         /DEBUG:FULL /OPT:REF /OPT:ICF /PDBALTPATH:%_PDB%)
     target_link_libraries(pdf-era PRIVATE dbghelp dwmapi advapi32 user32)
-    target_link_libraries(era_core PUBLIC advapi32 user32 gdi32 shell32 comdlg32 crypt32 ws2_32)
+    target_link_libraries(era_core PUBLIC advapi32 user32 gdi32 shell32 comdlg32 crypt32 ws2_32 dbghelp)
     target_compile_definitions(pdf-era PRIVATE _CRT_SECURE_NO_WARNINGS NOMINMAX WIN32_LEAN_AND_MEAN)
     target_compile_definitions(era_core PRIVATE _CRT_SECURE_NO_WARNINGS NOMINMAX WIN32_LEAN_AND_MEAN)
 else()

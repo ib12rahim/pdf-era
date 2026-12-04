@@ -1,4 +1,5 @@
 #include "Platform.h"
+#include "../core/CrashHandler.h"
 
 #include <QCoreApplication>
 #include <QDateTime>
@@ -9,7 +10,6 @@
 #ifdef _WIN32
 #include <windows.h>
 #include <dwmapi.h>
-#include <dbghelp.h>
 #endif
 
 namespace era::platform {
@@ -33,41 +33,9 @@ void setDarkTitleBar(QWidget *w, bool dark)
 #endif
 }
 
-#ifdef _WIN32
-static wchar_t g_dumpDir[MAX_PATH] = { 0 };
-
-static LONG WINAPI crashFilter(EXCEPTION_POINTERS *info)
-{
-    SYSTEMTIME t;
-    GetLocalTime(&t);
-    wchar_t path[MAX_PATH];
-    swprintf(path, MAX_PATH, L"%s\\PDF-ERA-crash-%04d%02d%02d-%02d%02d%02d.dmp", g_dumpDir, t.wYear, t.wMonth, t.wDay,
-             t.wHour, t.wMinute, t.wSecond);
-    HANDLE f = CreateFileW(path, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (f != INVALID_HANDLE_VALUE) {
-        MINIDUMP_EXCEPTION_INFORMATION mei;
-        mei.ThreadId = GetCurrentThreadId();
-        mei.ExceptionPointers = info;
-        mei.ClientPointers = FALSE;
-        MiniDumpWriteDump(GetCurrentProcess(), GetCurrentProcessId(), f,
-                          MINIDUMP_TYPE(MiniDumpWithIndirectlyReferencedMemory | MiniDumpScanMemory), &mei, nullptr,
-                          nullptr);
-        CloseHandle(f);
-    }
-    return EXCEPTION_CONTINUE_SEARCH;
-}
-#endif
-
 void installCrashHandler(const QString &dir)
 {
-#ifdef _WIN32
-    QDir().mkpath(dir);
-    const std::wstring d = QDir::toNativeSeparators(dir).toStdWString();
-    wcsncpy(g_dumpDir, d.c_str(), MAX_PATH - 1);
-    SetUnhandledExceptionFilter(crashFilter);
-#else
-    Q_UNUSED(dir);
-#endif
+    era::installCrashHandler(dir);
 }
 
 bool isPortable()

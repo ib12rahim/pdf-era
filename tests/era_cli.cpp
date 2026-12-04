@@ -3,6 +3,7 @@
 #include "core/PdfDocument.h"
 #include "core/TextIndex.h"
 #include "core/OcrEngine.h"
+#include "core/CrashHandler.h"
 
 #include <QGuiApplication>
 #include <QCoreApplication>
@@ -44,11 +45,18 @@ static QVector<int> parsePages(const QString &s)
 
 int main(int argc, char **argv)
 {
-    QGuiApplication app(argc, argv);
+    installCrashHandler(QString());
+    if (qEnvironmentVariableIsSet("ERA_TRACE"))
+        fprintf(stderr, "trace: start\n");
+    QCoreApplication app(argc, argv);
+    if (qEnvironmentVariableIsSet("ERA_TRACE"))
+        fprintf(stderr, "trace: QGuiApplication ok\n");
     QStringList a = app.arguments();
     if (a.size() < 3)
         return usage();
     initMuPdf();
+    if (qEnvironmentVariableIsSet("ERA_TRACE"))
+        fprintf(stderr, "trace: MuPDF ok\n");
     const QString cmd = a[1];
     QElapsedTimer t;
     t.start();
