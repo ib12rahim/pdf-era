@@ -218,24 +218,26 @@ jobs:
             dist/ui-screenshot.png
             logs
 
-      # Logs need a GitHub sign-in; the run summary is public, so failures are copied there.
+      # Step logs need a GitHub sign-in, but annotations are public: copy the key lines there.
       - name: Report failure details
         if: failure()
         shell: pwsh
         run: |
-          "## Failure details" >> $env:GITHUB_STEP_SUMMARY
           foreach ($f in Get-ChildItem logs -Filter *.log -ErrorAction SilentlyContinue) {
-            $lines = Get-Content $f.FullName
-            $err = $lines | Select-String -Pattern 'error|fatal|failed|cannot|not found' -CaseSensitive:$false | Select-Object -Last 40
-            "### $($f.Name) - matching lines" >> $env:GITHUB_STEP_SUMMARY
-            '```' >> $env:GITHUB_STEP_SUMMARY
-            $err | ForEach-Object { $_.Line.Substring(0, [Math]::Min(400, $_.Line.Length)) } >> $env:GITHUB_STEP_SUMMARY
-            '```' >> $env:GITHUB_STEP_SUMMARY
-            "### $($f.Name) - last 40 lines" >> $env:GITHUB_STEP_SUMMARY
-            '```' >> $env:GITHUB_STEP_SUMMARY
-            $lines | Select-Object -Last 40 | ForEach-Object { $_.Substring(0, [Math]::Min(400, $_.Length)) } >> $env:GITHUB_STEP_SUMMARY
-            '```' >> $env:GITHUB_STEP_SUMMARY
+            $lines = Get-Content $f.FullName | Where-Object { $_ -and $_ -notmatch '^\*{5,}|^Windows PowerShell transcript|^(Start|End) time|^Username|^RunAs|^Configuration Name|^Machine|^Host Application|^Process ID|^PSVersion|^PSEdition|^GitCommitId|^OS|^Platform|^PSCompatibleVersions|^PSRemotingProtocolVersion|^SerializationVersion|^WSManStackVersion' }
+            $err = $lines | Where-Object { $_ -match 'error|fatal|FAIL|cannot|not found|exception' } | Select-Object -Last 15
+            $tail = $lines | Select-Object -Last 30
+            $msg = (($err + '----- last lines -----' + $tail) | ForEach-Object { $_.Substring(0, [Math]::Min(300, $_.Length)) -replace '%','%25' }) -join '%0A'
+            Write-Host "::error title=$($f.Name)::$msg"
           }
+          $cli = "dist/PDF-ERA/era-cli.exe"
+          if (Test-Path $cli) {
+            & $cli info tests/data/sample.pdf *> logs/probe.txt
+            $code = $LASTEXITCODE
+            $out = (Get-Content logs/probe.txt -ErrorAction SilentlyContinue | Select-Object -First 20) -join '%0A'
+            Write-Host ("::error title=era-cli probe::exit code $code (0x{0:X8})%0A$out" -f $code)
+          }
+          Write-Host "::error title=dist files::$((Get-ChildItem dist/PDF-ERA -Name | Select-Object -First 60) -join ', ')"
 
       - name: Publish release
         if: startsWith(github.ref, 'refs/tags/v')

@@ -80,7 +80,8 @@ QToolTip { background: %INPUT%; color: %TEXT%; border: 1px solid %BORDER%; paddi
 #RibbonTabBar { background: %CHROME%; }
 #RibbonTabButton { background: transparent; border: none; padding: 4px 12px 6px 12px; font-weight: 600; font-size: 10pt; color: %TEXT%; }
 #RibbonTabButton:hover { color: %ACCENT%; }
-#RibbonTabButton::menu-indicator { image: none; width: 0; }
+QToolButton#RibbonTabButton::menu-indicator { image: none; width: 0px; height: 0px; }
+QToolButton#RibbonTabButton[popupMode="2"] { padding-right: 12px; }
 #RibbonTabButton:checked { color: %ACCENT%; border-bottom: 2px solid %ACCENT%; }
 #RibbonPanel { background: %CHROME%; border-bottom: 1px solid %BORDER%; }
 #RibbonGroupSep { background: %BORDER%; }
@@ -96,6 +97,8 @@ QToolTip { background: %INPUT%; color: %TEXT%; border: 1px solid %BORDER%; paddi
 #DocTabs QTabBar::tab { background: %STRIP%; color: %TEXT%; padding: 6px 10px; min-width: 120px; max-width: 220px; border-right: 1px solid %CHROME%; }
 #DocTabs QTabBar::tab:selected { background: %HOVER%; color: %ACCENT%; border-bottom: 2px solid %ACCENT%; }
 #DocTabs QTabBar::tab:hover:!selected { background: %HOVER%; }
+#DocTabs QTabBar::close-button { image: url(%CLOSEICON%); subcontrol-position: right; }
+#DocTabs QTabBar::close-button:hover { background: %PRESSED%; border-radius: 2px; }
 #SideBar { background: %STRIP%; border-right: 1px solid %CHROME%; }
 #SideBar QToolButton { background: transparent; border: none; padding: 6px; border-radius: 3px; }
 #SideBar QToolButton:hover { background: %HOVER%; }
@@ -153,6 +156,8 @@ QSplitter::handle { background: %CHROME%; }
     s.replace(QLatin1String("%ACCENT%"), hex(p.accent));
     s.replace(QLatin1String("%BORDER%"), hex(p.border));
     s.replace(QLatin1String("%INPUT%"), hex(p.input));
+    s.replace(QLatin1String("%CLOSEICON%"), g_mode == Theme::Dark ? QStringLiteral(":/icons/tab-close-dark.svg")
+                                                                   : QStringLiteral(":/icons/tab-close-light.svg"));
     qApp->setStyleSheet(s);
 }
 

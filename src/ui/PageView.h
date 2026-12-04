@@ -177,6 +177,8 @@ private:
     QPointF m_loupeVp;
     QImage m_loupeImage;
     quint64 m_loupeKey = 0;
+    bool m_loupeBusy = false;
+    bool m_loupeDirty = false;
     static constexpr int kLoupeW = 360;
     static constexpr int kLoupeH = 220;
     static constexpr double kLoupeFactor = 4.0;

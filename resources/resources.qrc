@@ -1,5 +1,7 @@
 <RCC>
   <qresource prefix="/">
     <file>icons/pdf-era.svg</file>
+    <file>icons/tab-close-dark.svg</file>
+    <file>icons/tab-close-light.svg</file>
   </qresource>
 </RCC>

@@ -717,9 +717,14 @@ void PageView::onRendered(int viewId, quint64 key, int revision, const QImage &i
     if (viewId != m_viewId)
         return;
     if (key == m_loupeKey) {
+        m_loupeBusy = false;
         if (!img.isNull()) {
             m_loupeImage = img;
             viewport()->update();
+        }
+        if (m_loupeDirty && m_loupeVisible) {
+            m_loupeDirty = false;
+            updateLoupe(m_loupeVp);
         }
         return;
     }
@@ -1129,6 +1134,12 @@ void PageView::updateLoupe(QPointF vp)
     }
     m_loupeVisible = true;
     m_loupeVp = vp;
+    if (m_loupeBusy) { // one render in flight at a time; the latest position follows when it lands
+        m_loupeDirty = true;
+        viewport()->update();
+        return;
+    }
+    m_loupeBusy = true;
     const double dpr = viewport()->devicePixelRatioF();
     const double scale = qMin(pxPerPoint() * kLoupeFactor, 64.0 * screenScale()) * dpr;
     const QTransform t = toQt(PdfDocument::deviceMatrix(m_doc->pageBounds(page), scale, m_rotation));
