@@ -134,7 +134,8 @@ jobs:
           # Newest redistributable only: an older msvcp140.dll crashes code built with the current STL (std::mutex).
           $crt = Get-ChildItem "$vs\VC\Redist\MSVC" -Recurse -Filter "vcruntime140.dll" |
                  Where-Object { $_.FullName -match '\\x64\\Microsoft\.VC14\d\.CRT\\' -and $_.FullName -notmatch 'onecore|debug' } |
-                 Sort-Object { [version]$_.VersionInfo.FileVersion } -Descending | Select-Object -First 1
+                 Sort-Object { $v = [version]'0.0'; [void][version]::TryParse($_.Directory.Parent.Parent.Name, [ref]$v); $v } -Descending |
+                 Select-Object -First 1
           if ($crt) { Copy-Item (Join-Path $crt.DirectoryName '*.dll') $app/; Write-Host "CRT from $($crt.DirectoryName)" }
           else { Write-Warning "VC++ runtime not found; installer will rely on the system copy" }
           New-Item -ItemType Directory -Force $app/tessdata | Out-Null
