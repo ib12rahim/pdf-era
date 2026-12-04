@@ -30,9 +30,9 @@ jobs:
           Write-Host "PDF ERA version $v"
 
       # ------------------------------------------------------------ MuPDF (cached)
-      - name: Cache MuPDF build
+      - name: Restore MuPDF build
         id: mupdf-cache
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
           path: |
             third_party/mupdf/include
@@ -57,14 +57,29 @@ jobs:
         if: steps.mupdf-cache.outputs.cache-hit != 'true'
         shell: pwsh
         run: |
+          New-Item -ItemType Directory -Force logs | Out-Null
           msbuild third_party/mupdf/platform/win32/mupdf.sln /t:libmupdf /m `
             /p:Configuration=Release /p:Platform=x64 /p:PlatformToolset=v143 /p:WindowsTargetPlatformVersion=10.0 `
-            /p:WholeProgramOptimization=false /v:minimal
+            /p:WholeProgramOptimization=false /v:minimal 2>&1 | Tee-Object -FilePath logs/mupdf.log
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           New-Item -ItemType Directory -Force mupdf-libs | Out-Null
           Get-ChildItem third_party/mupdf/platform/win32 -Recurse -Filter *.lib |
             Where-Object { $_.FullName -match '\\x64\\Release\\' } |
             ForEach-Object { Copy-Item $_.FullName mupdf-libs/ -Force; Write-Host $_.Name }
+
+      - name: Save MuPDF build
+        if: steps.mupdf-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            third_party/mupdf/include
+            third_party/mupdf/thirdparty/tesseract/include
+            third_party/mupdf/thirdparty/tesseract/tessdata/pdf.ttf
+            third_party/mupdf/thirdparty/leptonica/src
+            third_party/mupdf/scripts/tesseract
+            third_party/mupdf/source/fitz
+            mupdf-libs
+          key: mupdf-${{ env.MUPDF_VERSION }}-x64-v3
 
       # ------------------------------------------------------------ Qt
       - name: Install Qt
@@ -89,13 +104,18 @@ jobs:
       - name: Configure
         shell: pwsh
         run: |
+          New-Item -ItemType Directory -Force logs | Out-Null
           cmake -S . -B build -G "Visual Studio 17 2022" -A x64 `
             -DMUPDF_DIR="${{ github.workspace }}/third_party/mupdf" `
-            -DMUPDF_LIBDIR="${{ github.workspace }}/mupdf-libs"
+            -DMUPDF_LIBDIR="${{ github.workspace }}/mupdf-libs" 2>&1 | Tee-Object -FilePath logs/configure.log
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Build
         shell: pwsh
-        run: cmake --build build --config Release --parallel
+        run: |
+          New-Item -ItemType Directory -Force logs | Out-Null
+          cmake --build build --config Release --parallel -- /v:minimal 2>&1 | Tee-Object -FilePath logs/build.log
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Package
         shell: pwsh
@@ -126,26 +146,6 @@ jobs:
           Copy-Item -Recurse $app dist/portable/PDF-ERA
           New-Item -ItemType File dist/portable/PDF-ERA/portable | Out-Null
           Compress-Archive -Path dist/portable/PDF-ERA -DestinationPath "dist/PDF-ERA-Portable-$v.zip"
-
-      - name: Smoke tests (CLI on sample files)
-        shell: pwsh
-        run: |
-          $cli = "dist/PDF-ERA/era-cli.exe"
-          & $cli info tests/data/sample.pdf
-          if ($LASTEXITCODE -ne 0) { exit 1 }
-          & $cli render tests/data/sample.pdf 1 1.0 dist/render-p1.png
-          if ($LASTEXITCODE -ne 0) { exit 1 }
-          $s = & $cli search tests/data/sample.pdf "*-PR-02?"
-          $s
-          if (-not ($s -match 'TOTAL [1-9]')) { Write-Error "search found nothing"; exit 1 }
-          $s = & $cli search tests/data/sample.pdf "PROCESS LINE, MAJOR"
-          $s
-          if (-not ($s -match '\[comment\]')) { Write-Error "SHX comment text not found"; exit 1 }
-          & $cli ocr tests/data/scan.pdf dist/scan_OCR.pdf --lang eng --mode drawing --tessdata dist/PDF-ERA/tessdata
-          if ($LASTEXITCODE -ne 0) { exit 1 }
-          $s = & $cli search dist/scan_OCR.pdf "200-HV-01??"
-          $s
-          if (-not ($s -match 'TOTAL [1-9]')) { Write-Error "OCR text not searchable"; exit 1 }
 
       - name: UI screenshot
         continue-on-error: true
@@ -180,7 +180,34 @@ jobs:
           name: PDF-ERA-Portable-${{ steps.ver.outputs.version }}
           path: dist/PDF-ERA-Portable-*.zip
 
+      - name: Smoke tests (CLI on sample files)
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force logs | Out-Null
+          Start-Transcript -Path logs/smoke.log -Force | Out-Null
+          $cli = "dist/PDF-ERA/era-cli.exe"
+          $ErrorActionPreference = 'Continue'
+          function Check($ok, $msg) { if (-not $ok) { Write-Host "SMOKE FAIL: $msg"; $script:failed = $true } else { Write-Host "SMOKE OK: $msg" } }
+          $failed = $false
+          $o = & $cli info tests/data/sample.pdf 2>&1 | Out-String; Write-Host $o
+          Check ($LASTEXITCODE -eq 0 -and $o -match 'pages 4') "info (exit $LASTEXITCODE)"
+          $o = & $cli render tests/data/sample.pdf 1 1.0 dist/render-p1.png 2>&1 | Out-String; Write-Host $o
+          Check ($LASTEXITCODE -eq 0 -and (Test-Path dist/render-p1.png)) "render (exit $LASTEXITCODE)"
+          $o = & $cli search tests/data/sample.pdf "*-PR-02?" 2>&1 | Out-String; Write-Host $o
+          Check ($o -match 'TOTAL [1-9]') "wildcard search"
+          $o = & $cli search tests/data/sample.pdf "PROCESS LINE, MAJOR" 2>&1 | Out-String; Write-Host $o
+          Check ($o -match '\[comment\]') "SHX comment text"
+          $o = & $cli ocr tests/data/scan.pdf dist/scan_OCR.pdf --lang eng --mode drawing --tessdata dist/PDF-ERA/tessdata 2>&1 | Out-String; Write-Host $o
+          Check ($LASTEXITCODE -eq 0) "ocr (exit $LASTEXITCODE)"
+          $o = & $cli search dist/scan_OCR.pdf "200-HV-01??" 2>&1 | Out-String; Write-Host $o
+          Check ($o -match 'TOTAL [1-9]') "OCR text searchable"
+          $o = & $cli search dist/scan_OCR.pdf "P-2000??" 2>&1 | Out-String; Write-Host $o
+          Check ($o -match 'TOTAL [1-9]') "OCR vertical text searchable"
+          Stop-Transcript | Out-Null
+          if ($failed) { exit 1 }
+
       - name: Upload test outputs and symbols
+        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: test-outputs-and-symbols
@@ -189,6 +216,26 @@ jobs:
             dist/render-p1.png
             dist/scan_OCR.pdf
             dist/ui-screenshot.png
+            logs
+
+      # Logs need a GitHub sign-in; the run summary is public, so failures are copied there.
+      - name: Report failure details
+        if: failure()
+        shell: pwsh
+        run: |
+          "## Failure details" >> $env:GITHUB_STEP_SUMMARY
+          foreach ($f in Get-ChildItem logs -Filter *.log -ErrorAction SilentlyContinue) {
+            $lines = Get-Content $f.FullName
+            $err = $lines | Select-String -Pattern 'error|fatal|failed|cannot|not found' -CaseSensitive:$false | Select-Object -Last 40
+            "### $($f.Name) - matching lines" >> $env:GITHUB_STEP_SUMMARY
+            '```' >> $env:GITHUB_STEP_SUMMARY
+            $err | ForEach-Object { $_.Line.Substring(0, [Math]::Min(400, $_.Line.Length)) } >> $env:GITHUB_STEP_SUMMARY
+            '```' >> $env:GITHUB_STEP_SUMMARY
+            "### $($f.Name) - last 40 lines" >> $env:GITHUB_STEP_SUMMARY
+            '```' >> $env:GITHUB_STEP_SUMMARY
+            $lines | Select-Object -Last 40 | ForEach-Object { $_.Substring(0, [Math]::Min(400, $_.Length)) } >> $env:GITHUB_STEP_SUMMARY
+            '```' >> $env:GITHUB_STEP_SUMMARY
+          }
 
       - name: Publish release
         if: startsWith(github.ref, 'refs/tags/v')
