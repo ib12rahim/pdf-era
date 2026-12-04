@@ -68,6 +68,8 @@ if(MSVC)
     target_link_libraries(era_core PUBLIC advapi32 user32 gdi32 shell32 comdlg32 crypt32 ws2_32 dbghelp)
     target_compile_definitions(pdf-era PRIVATE _CRT_SECURE_NO_WARNINGS NOMINMAX WIN32_LEAN_AND_MEAN)
     target_compile_definitions(era_core PRIVATE _CRT_SECURE_NO_WARNINGS NOMINMAX WIN32_LEAN_AND_MEAN)
+    # Stay compatible with an older msvcp140.dll that may be found before ours (VS 2022 17.10 mutex change).
+    target_compile_definitions(era_core PUBLIC _DISABLE_CONSTEXPR_MUTEX_CONSTRUCTOR)
 else()
     target_compile_options(era_core PRIVATE -Wall -Wno-unused-parameter)
 endif()

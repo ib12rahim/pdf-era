@@ -131,8 +131,10 @@ jobs:
             --dir $app $app/era-cli.exe
           # Visual C++ runtime next to the exe (app-local), so no separate redistributable is needed.
           $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath
+          # Newest redistributable only: an older msvcp140.dll crashes code built with the current STL (std::mutex).
           $crt = Get-ChildItem "$vs\VC\Redist\MSVC" -Recurse -Filter "vcruntime140.dll" |
-                 Where-Object { $_.FullName -match '\\x64\\Microsoft\.VC14\d\.CRT\\' } | Select-Object -First 1
+                 Where-Object { $_.FullName -match '\\x64\\Microsoft\.VC14\d\.CRT\\' -and $_.FullName -notmatch 'onecore|debug' } |
+                 Sort-Object { [version]$_.VersionInfo.FileVersion } -Descending | Select-Object -First 1
           if ($crt) { Copy-Item (Join-Path $crt.DirectoryName '*.dll') $app/; Write-Host "CRT from $($crt.DirectoryName)" }
           else { Write-Warning "VC++ runtime not found; installer will rely on the system copy" }
           New-Item -ItemType Directory -Force $app/tessdata | Out-Null
