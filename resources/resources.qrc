@@ -1,0 +1,5 @@
+<RCC>
+  <qresource prefix="/">
+    <file>icons/pdf-era.svg</file>
+  </qresource>
+</RCC>

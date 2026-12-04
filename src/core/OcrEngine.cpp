@@ -1,0 +1,1237 @@
+#include "OcrEngine.h"
+#include "TextIndex.h"
+
+#include <tesseract/baseapi.h>
+
+#include <QCoreApplication>
+#include <QDir>
+#include <QFile>
+#include <QFileInfo>
+#include <QtMath>
+#include <QRegularExpression>
+#include <QImage>
+#include <QPainter>
+#include <cmath>
+#include <mutex>
+#include <vector>
+#include <algorithm>
+#include <memory>
+#include <string>
+#include <cstring>
+#include <functional>
+
+extern "C" {
+// Exported by libmupdf (source/fitz/leptonica-wrap.c): route Leptonica allocations through MuPDF.
+void fz_set_leptonica_mem(fz_context *ctx);
+void fz_clear_leptonica_mem(fz_context *ctx);
+}
+
+namespace era {
+
+namespace {
+
+std::mutex g_ocrMutex;
+
+struct TessSession {
+    fz_context *ctx = nullptr;
+    tesseract::TessBaseAPI *api = nullptr;
+    QString error;
+
+    TessSession(fz_context *c, const OcrOptions &o)
+        : ctx(c)
+    {
+        fz_try(ctx)
+            fz_set_leptonica_mem(ctx);
+        fz_catch(ctx)
+        {
+            error = QStringLiteral("OCR engine is busy");
+            ctx = nullptr;
+            return;
+        }
+        api = new tesseract::TessBaseAPI();
+        const QByteArray data = QDir::toNativeSeparators(o.tessdata).toUtf8();
+        const QByteArray lang = o.languages.toUtf8();
+        std::vector<std::string> keys, vals;
+        if (o.mode == OcrOptions::Drawing) {
+            // Tags and line numbers are not dictionary words.
+            keys = { "load_system_dawg", "load_freq_dawg" };
+            vals = { "0", "0" };
+        }
+        if (api->Init(data.constData(), lang.constData(), tesseract::OEM_LSTM_ONLY, nullptr, 0, &keys, &vals,
+                      false) != 0) {
+            error = QStringLiteral("Cannot load OCR language data '%1' from %2").arg(o.languages, o.tessdata);
+            delete api;
+            api = nullptr;
+            return;
+        }
+#ifndef _WIN32
+        api->SetVariable("debug_file", "/dev/null");
+#endif
+        api->SetPageSegMode(o.mode == OcrOptions::Drawing ? tesseract::PSM_SPARSE_TEXT : tesseract::PSM_AUTO);
+    }
+    ~TessSession()
+    {
+        if (api) {
+            api->End();
+            delete api;
+        }
+        if (ctx)
+            fz_clear_leptonica_mem(ctx);
+    }
+    bool ok() const { return api != nullptr; }
+};
+
+int modeDpi(const OcrOptions &o)
+{
+    if (o.dpi > 0)
+        return o.dpi;
+    switch (o.mode) {
+    case OcrOptions::Fast: return 300;
+    case OcrOptions::High: return 400;
+    case OcrOptions::Drawing: return 400;
+    }
+    return 300;
+}
+
+// Remove long horizontal / vertical dark runs (pipe lines, borders) that confuse recognition.
+void removeLongLines(std::vector<uint8_t> &img, int w, int h, int minRun)
+{
+    std::vector<uint8_t> mask(size_t(w) * h, 0);
+    const uint8_t dark = 140;
+    for (int y = 0; y < h; ++y) {
+        const uint8_t *row = img.data() + size_t(y) * w;
+        int start = -1;
+        for (int x = 0; x <= w; ++x) {
+            const bool d = x < w && row[x] < dark;
+            if (d && start < 0)
+                start = x;
+            if (!d && start >= 0) {
+                if (x - start >= minRun)
+                    std::memset(mask.data() + size_t(y) * w + start, 1, size_t(x - start));
+                start = -1;
+            }
+        }
+    }
+    for (int x = 0; x < w; ++x) {
+        int start = -1;
+        for (int y = 0; y <= h; ++y) {
+            const bool d = y < h && img[size_t(y) * w + x] < dark;
+            if (d && start < 0)
+                start = y;
+            if (!d && start >= 0) {
+                if (y - start >= minRun)
+                    for (int k = start; k < y; ++k)
+                        mask[size_t(k) * w + x] = 1;
+                start = -1;
+            }
+        }
+    }
+    for (size_t i = 0; i < img.size(); ++i)
+        if (mask[i])
+            img[i] = 255;
+}
+
+std::vector<uint8_t> rotateBuffer(const std::vector<uint8_t> &src, int w, int h, int rot, int *ow, int *oh)
+{
+    std::vector<uint8_t> dst(src.size());
+    if (rot == 90) { // clockwise: x' = h-1-y, y' = x
+        *ow = h;
+        *oh = w;
+        for (int y = 0; y < h; ++y)
+            for (int x = 0; x < w; ++x)
+                dst[size_t(x) * h + (h - 1 - y)] = src[size_t(y) * w + x];
+    } else { // 270 clockwise: x' = y, y' = w-1-x
+        *ow = h;
+        *oh = w;
+        for (int y = 0; y < h; ++y)
+            for (int x = 0; x < w; ++x)
+                dst[size_t(w - 1 - x) * h + y] = src[size_t(y) * w + x];
+    }
+    return dst;
+}
+
+// Map a point in a rotated buffer back to the unrotated tile.
+QPointF unrotate(QPointF p, int rot, int w, int h)
+{
+    if (rot == 90)
+        return QPointF(p.y(), h - p.x());
+    if (rot == 270)
+        return QPointF(w - p.y(), p.x());
+    return p;
+}
+
+int alnumCount(const QString &s)
+{
+    int n = 0;
+    for (QChar c : s)
+        if (c.isLetterOrNumber())
+            ++n;
+    return n;
+}
+
+// Tag grammar repair: in tags such as 2"-OD-200024 or 200-HV-0109 the code segment is letters and the
+// number segments are digits, so swap the usual look-alikes (0/O, 1/I, 5/S, 8/B, 2/Z) where they sit.
+QString fixTagCharacters(const QString &t)
+{
+    const QStringList seg = t.split(QLatin1Char('-'));
+    if (seg.size() < 2 || seg.size() > 6)
+        return t;
+    auto digitsOf = [](const QString &x) {
+        int d = 0;
+        for (QChar c : x)
+            d += c.isDigit() ? 1 : 0;
+        return d;
+    };
+    auto lettersOf = [](const QString &x) {
+        int l = 0;
+        for (QChar c : x)
+            l += c.isLetter() ? 1 : 0;
+        return l;
+    };
+    auto toDigits = [](QString x) {
+        for (QChar &c : x) {
+            switch (c.unicode()) {
+            case 'O': case 'o': case 'D': c = QLatin1Char('0'); break;
+            case 'I': case 'l': case '|': c = QLatin1Char('1'); break;
+            case 'S': c = QLatin1Char('5'); break;
+            case 'B': c = QLatin1Char('8'); break;
+            case 'Z': c = QLatin1Char('2'); break;
+            default: break;
+            }
+        }
+        return x;
+    };
+    auto toLetters = [](QString x) {
+        for (QChar &c : x) {
+            switch (c.unicode()) {
+            case '0': c = QLatin1Char('O'); break;
+            case '1': c = QLatin1Char('I'); break;
+            case '5': c = QLatin1Char('S'); break;
+            case '8': c = QLatin1Char('B'); break;
+            case '2': c = QLatin1Char('Z'); break;
+            default: break;
+            }
+        }
+        return x;
+    };
+    QStringList out = seg;
+    // Pattern A: <number>[" ] - <CODE> - <number...>   (line numbers and instrument / valve tags)
+    const bool firstNumeric = digitsOf(seg[0]) >= 1 && digitsOf(seg[0]) >= lettersOf(seg[0]);
+    if (seg.size() >= 3 && firstNumeric && seg[1].size() <= 4 && lettersOf(seg[1]) >= 1 && digitsOf(seg[2]) >= 2) {
+        out[0] = toDigits(seg[0]);
+        out[1] = toLetters(seg[1]);
+        if (lettersOf(seg[2]) <= 1)
+            out[2] = toDigits(seg[2]);
+    }
+    // Pattern B: <CODE> - <number> (size prefix lost), e.g. 0D-200001
+    else if (seg.size() == 2 && seg[0].size() <= 3 && lettersOf(seg[0]) >= 1 && digitsOf(seg[1]) >= 4
+             && lettersOf(seg[1]) <= 1) {
+        out[0] = toLetters(seg[0]);
+        out[1] = toDigits(seg[1]);
+    }
+    return out.join(QLatin1Char('-'));
+}
+
+// Clean up typical misreads on CAD (SHX) lettering.
+QString normalizeOcrText(QString t)
+{
+    t = t.trimmed();
+    static const QRegularExpression dashes(QStringLiteral("[\\x{2010}-\\x{2015}\\x{2212}\\-]{1,3}"));
+    t.replace(dashes, QStringLiteral("-"));
+    // inch mark misread as degree / quotes after a size number: 2°-P-... -> 2"-P-...
+    static const QRegularExpression inch(QStringLiteral("^(\\d{1,2}(?:/\\d{1,2})?)[\\x{00B0}\\x{00BA}\\x{201C}\\x{201D}\\x{2019}\\\"]+-"));
+    t.replace(inch, QStringLiteral("\\1\"-"));
+    static const QRegularExpression inchEnd(QStringLiteral("^(\\d{1,2}(?:/\\d{1,2})?)[\\x{00B0}\\x{00BA}\\x{201C}\\x{201D}\\x{2019}]+$"));
+    t.replace(inchEnd, QStringLiteral("\\1\""));
+    return fixTagCharacters(t);
+}
+
+// Tag-like tokens (line numbers, instrument and valve tags) get a lower confidence bar.
+bool looksLikeTag(const QString &t)
+{
+    static const QRegularExpression re(QStringLiteral("^[\\w\"/]{1,8}(-[\\w\"/]{1,8}){1,5}$"));
+    bool digit = false, letter = false;
+    for (QChar c : t) {
+        digit |= c.isDigit();
+        letter |= c.isLetter();
+    }
+    return digit && t.size() >= 4 && (re.match(t).hasMatch() || (letter && digit));
+}
+
+struct Box {
+    int x0, y0, x1, y1; // inclusive-exclusive
+    int area = 0;       // dark pixels
+    int w() const { return x1 - x0; }
+    int h() const { return y1 - y0; }
+};
+
+// Connected components of dark pixels (run-based union-find, 8-connected).
+std::vector<Box> components(const std::vector<uint8_t> &img, int w, int h, uint8_t threshold)
+{
+    struct Run { int y, x0, x1, parent; };
+    std::vector<Run> runs;
+    runs.reserve(size_t(h) * 8);
+    std::vector<int> rowStart(static_cast<size_t>(h) + 1, 0);
+    for (int y = 0; y < h; ++y) {
+        rowStart[y] = int(runs.size());
+        const uint8_t *row = img.data() + size_t(y) * w;
+        int x = 0;
+        while (x < w) {
+            while (x < w && row[x] >= threshold)
+                ++x;
+            if (x >= w)
+                break;
+            const int s0 = x;
+            while (x < w && row[x] < threshold)
+                ++x;
+            runs.push_back({ y, s0, x, int(runs.size()) });
+        }
+    }
+    rowStart[h] = int(runs.size());
+    auto find = [&](int i) {
+        while (runs[i].parent != i) {
+            runs[i].parent = runs[runs[i].parent].parent;
+            i = runs[i].parent;
+        }
+        return i;
+    };
+    for (int y = 1; y < h; ++y) {
+        int a = rowStart[y - 1];
+        const int aEnd = rowStart[y];
+        for (int b = rowStart[y]; b < rowStart[y + 1]; ++b) {
+            while (a < aEnd && runs[a].x1 < runs[b].x0) // 8-connectivity: touching diagonally counts
+                ++a;
+            for (int k = a; k < aEnd && runs[k].x0 <= runs[b].x1; ++k) {
+                const int ra = find(k), rb = find(b);
+                if (ra != rb)
+                    runs[rb].parent = ra;
+            }
+        }
+    }
+    std::vector<int> idx(runs.size(), -1);
+    std::vector<Box> boxes;
+    for (size_t i = 0; i < runs.size(); ++i) {
+        const int r = find(int(i));
+        if (idx[r] < 0) {
+            idx[r] = int(boxes.size());
+            boxes.push_back({ runs[i].x0, runs[i].y, runs[i].x1, runs[i].y + 1, 0 });
+        }
+        Box &b = boxes[size_t(idx[r])];
+        b.area += runs[i].x1 - runs[i].x0;
+        b.x0 = qMin(b.x0, runs[i].x0);
+        b.x1 = qMax(b.x1, runs[i].x1);
+        b.y0 = qMin(b.y0, runs[i].y);
+        b.y1 = qMax(b.y1, runs[i].y + 1);
+    }
+    return boxes;
+}
+
+bool isSolidShape(const std::vector<uint8_t> &img, int w, const Box &b)
+{
+    const int bw = b.w(), bh = b.h();
+    const int T = qMax(10, int(0.3 * qMin(bw, bh)));
+    std::vector<uint16_t> hrun(size_t(bw) * bh, 0), vrun(size_t(bw) * bh, 0);
+    auto dark = [&](int x, int y) { return img[size_t(b.y0 + y) * w + b.x0 + x] < 160; };
+    for (int y = 0; y < bh; ++y) {
+        int x = 0;
+        while (x < bw) {
+            if (!dark(x, y)) { ++x; continue; }
+            int e = x;
+            while (e < bw && dark(e, y))
+                ++e;
+            for (int k = x; k < e; ++k)
+                hrun[size_t(y) * bw + k] = uint16_t(e - x);
+            x = e;
+        }
+    }
+    for (int x = 0; x < bw; ++x) {
+        int y = 0;
+        while (y < bh) {
+            if (!dark(x, y)) { ++y; continue; }
+            int e = y;
+            while (e < bh && dark(x, e))
+                ++e;
+            for (int k = y; k < e; ++k)
+                vrun[size_t(k) * bw + x] = uint16_t(e - y);
+            y = e;
+        }
+    }
+    int deep = 0, total = 0;
+    for (size_t i = 0; i < hrun.size(); ++i) {
+        if (!hrun[i])
+            continue;
+        ++total;
+        if (hrun[i] >= T && vrun[i] >= T)
+            ++deep;
+    }
+    return total > 0 && deep > 0.35 * total;
+}
+
+// Group glyph-sized components into horizontal and vertical (bottom-to-top) text lines.
+void findTextLines(const std::vector<uint8_t> &img, int w, int h, int dpi, QVector<QRect> *hLines)
+{
+    std::vector<Box> all = components(img, w, h, 160);
+    const int minH = qMax(8, int(dpi * 0.035));  // ~0.9 mm
+    const int maxH = int(dpi * 0.32);            // ~8 mm
+    std::vector<Box> glyphs;
+    glyphs.reserve(all.size());
+    for (const Box &b : all) {
+        const int bw = b.w(), bh = b.h();
+        const int big = qMax(bw, bh), small = qMin(bw, bh);
+        if (big < minH || big > maxH)
+            continue;
+        if (small < 2)
+            continue;
+        // Filled symbols (valve bodies, arrow heads, solid triangles) have a solid interior; lettering is
+        // made of thin strokes whose pixels are never deep inside both a long horizontal and vertical run.
+        const double density = double(b.area) / (double(bw) * bh);
+        if (density > 0.35 && small >= 10 && isSolidShape(img, w, b))
+            continue;
+        glyphs.push_back(b);
+    }
+    const int n = int(glyphs.size());
+    // Union-find over glyphs for horizontal neighbours.
+    auto groupBy = [&](bool horizontal) {
+        std::vector<int> parent(static_cast<size_t>(n));
+        for (int i = 0; i < n; ++i)
+            parent[size_t(i)] = i;
+        std::function<int(int)> find = [&](int i) {
+            while (parent[size_t(i)] != i) {
+                parent[size_t(i)] = parent[size_t(parent[size_t(i)])];
+                i = parent[size_t(i)];
+            }
+            return i;
+        };
+        // Sort indices along the reading axis.
+        std::vector<int> order(static_cast<size_t>(n));
+        for (int i = 0; i < n; ++i)
+            order[size_t(i)] = i;
+        std::sort(order.begin(), order.end(), [&](int a, int b) {
+            return horizontal ? glyphs[size_t(a)].x0 < glyphs[size_t(b)].x0 : glyphs[size_t(a)].y1 > glyphs[size_t(b)].y1;
+        });
+        for (int oi = 0; oi < n; ++oi) {
+            const Box &a = glyphs[size_t(order[size_t(oi)])];
+            const int ah = horizontal ? a.h() : a.w(); // text height along the cross axis
+            for (int oj = oi + 1; oj < n; ++oj) {
+                const Box &b = glyphs[size_t(order[size_t(oj)])];
+                const int bh = horizontal ? b.h() : b.w();
+                const int hmax = qMax(ah, bh);
+                // gap along the reading axis
+                const int gap = horizontal ? b.x0 - a.x1 : a.y0 - b.y1;
+                const int start = horizontal ? b.x0 - a.x0 : a.y1 - b.y1;
+                if (start > 3 * hmax + (horizontal ? a.w() : a.h()))
+                    break;
+                // Vertical text has tight letter spacing and uniform glyph width; stacked lines of
+                // horizontal text (notes) have wider gaps and varying widths, so they do not chain.
+                if (gap > int((horizontal ? 0.9 : 0.7) * hmax))
+                    continue;
+                if (horizontal ? qMax(ah, bh) > 2 * qMin(ah, bh) + 4 : qMax(ah, bh) > 1.35 * qMin(ah, bh) + 3)
+                    continue;
+                const int ov = horizontal ? qMin(a.y1, b.y1) - qMax(a.y0, b.y0) : qMin(a.x1, b.x1) - qMax(a.x0, b.x0);
+                if (ov < 0.55 * qMin(ah, bh))
+                    continue;
+                const int ra = find(order[size_t(oi)]), rb = find(order[size_t(oj)]);
+                if (ra != rb)
+                    parent[size_t(rb)] = ra;
+            }
+        }
+        std::vector<std::vector<int>> groups(static_cast<size_t>(n));
+        for (int i = 0; i < n; ++i)
+            groups[size_t(find(i))].push_back(i);
+        return groups;
+    };
+
+    std::vector<char> usedH(static_cast<size_t>(n), 0);
+    const auto hg = groupBy(true);
+    // Second stage: merge neighbouring groups on the same baseline (joins size prefixes such as 2" to
+    // the rest of a line number across a long dash).
+    struct Line { QRect r; int glyphs; std::vector<int> members; };
+    std::vector<Line> lines;
+    for (const auto &g : hg) {
+        if (g.empty())
+            continue;
+        Line l { QRect(), int(g.size()), g };
+        for (int i : g) {
+            const Box &b = glyphs[size_t(i)];
+            l.r = l.r.united(QRect(b.x0, b.y0, b.w(), b.h()));
+        }
+        if (l.r.width() < l.r.height() && g.size() > 1)
+            continue; // vertical stack
+        lines.push_back(l);
+    }
+    std::sort(lines.begin(), lines.end(), [](const Line &a, const Line &b) { return a.r.left() < b.r.left(); });
+    std::vector<int> lp(lines.size());
+    for (size_t i = 0; i < lines.size(); ++i)
+        lp[i] = int(i);
+    std::function<int(int)> lfind = [&](int i) {
+        while (lp[size_t(i)] != i) {
+            lp[size_t(i)] = lp[size_t(lp[size_t(i)])];
+            i = lp[size_t(i)];
+        }
+        return i;
+    };
+    for (size_t i = 0; i < lines.size(); ++i) {
+        const QRect a = lines[i].r;
+        for (size_t j = i + 1; j < lines.size(); ++j) {
+            const QRect b = lines[j].r;
+            const int hmax = qMax(a.height(), b.height());
+            const int hmin = qMin(a.height(), b.height());
+            if (b.left() - (a.right() + 1) > int(1.7 * hmax))
+                break;
+            const int gap = b.left() - (a.right() + 1);
+            if (gap < -hmin || gap > int(1.7 * hmax))
+                continue;
+            if (hmax > 1.7 * hmin + 3)
+                continue;
+            const int ov = qMin(a.bottom(), b.bottom()) - qMax(a.top(), b.top());
+            if (ov < 0.6 * hmin)
+                continue;
+            const int ra = lfind(int(i)), rb = lfind(int(j));
+            if (ra != rb)
+                lp[size_t(rb)] = ra;
+        }
+    }
+    std::vector<Line> merged(lines.size());
+    for (size_t i = 0; i < lines.size(); ++i) {
+        Line &m = merged[size_t(lfind(int(i)))];
+        m.r = m.r.united(lines[i].r);
+        m.glyphs += lines[i].glyphs;
+        m.members.insert(m.members.end(), lines[i].members.begin(), lines[i].members.end());
+    }
+    for (const Line &m : merged) {
+        if (m.glyphs < 2)
+            continue;
+        for (int i : m.members)
+            usedH[size_t(i)] = 1;
+        hLines->push_back(m.r);
+    }
+}
+
+double polyArea(const QRectF &r) { return qMax(0.0, r.width()) * qMax(0.0, r.height()); }
+
+struct Candidate {
+    OcrWord w;
+    QRectF box;
+    double score;
+};
+
+} // namespace
+
+QString OcrEngine::defaultTessdata()
+{
+    const QString app = QCoreApplication::applicationDirPath();
+    for (const QString &p : { app + QStringLiteral("/tessdata"), app + QStringLiteral("/../share/tessdata"),
+                              QStringLiteral("/usr/share/tesseract-ocr/5/tessdata"),
+                              QStringLiteral("/usr/share/tessdata") }) {
+        if (QFileInfo::exists(p + QStringLiteral("/eng.traineddata")))
+            return QDir::cleanPath(p);
+    }
+    return app + QStringLiteral("/tessdata");
+}
+
+QStringList OcrEngine::availableLanguages(const QString &tessdata)
+{
+    QStringList out;
+    const QStringList files = QDir(tessdata).entryList({ QStringLiteral("*.traineddata") }, QDir::Files, QDir::Name);
+    for (const QString &f : files) {
+        const QString code = QFileInfo(f).completeBaseName();
+        if (code != QLatin1String("osd") && code != QLatin1String("equ"))
+            out << code;
+    }
+    return out;
+}
+
+static QVector<OcrWord> recognizeWithSession(TessSession &s, fz_context *ctx, fz_document *doc, int pageNo,
+                                             const OcrOptions &o, const std::atomic<bool> *cancel, QString *error,
+                                             const std::function<void(int)> &pct)
+{
+    QVector<OcrWord> result;
+    fz_page *page = nullptr;
+    fz_display_list *list = nullptr;
+    fz_device *ldev = nullptr;
+    fz_rect bounds;
+    fz_var(page);
+    fz_var(list);
+    fz_var(ldev);
+    bool ok = true;
+    fz_try(ctx)
+    {
+        page = fz_load_page(ctx, doc, pageNo);
+        bounds = fz_bound_page(ctx, page);
+        list = fz_new_display_list(ctx, bounds);
+        ldev = fz_new_list_device(ctx, list);
+        fz_run_page_contents(ctx, page, ldev, fz_identity, nullptr);
+        fz_close_device(ctx, ldev);
+    }
+    fz_always(ctx)
+    {
+        fz_drop_device(ctx, ldev);
+        fz_drop_page(ctx, page);
+    }
+    fz_catch(ctx)
+    {
+        ok = false;
+        if (error)
+            *error = lastError(ctx);
+    }
+    if (!ok) {
+        fz_drop_display_list(ctx, list);
+        return result;
+    }
+
+    const int dpi = modeDpi(o);
+    const double scale = dpi / 72.0;
+    const QRectF qb(bounds.x0, bounds.y0, bounds.x1 - bounds.x0, bounds.y1 - bounds.y0);
+    // page -> device: translate(-x0,-y0) * scale
+    const int W = qCeil(qb.width() * scale);
+    const int H = qCeil(qb.height() * scale);
+    const int tile = 3600;
+    const int overlap = 200;
+    const int nx = qMax(1, qCeil(double(W) / (tile - 2 * overlap)));
+    const int ny = qMax(1, qCeil(double(H) / (tile - 2 * overlap)));
+    const bool drawing = o.mode == OcrOptions::Drawing;
+
+    std::vector<Candidate> cands;
+    int step = 0;
+    for (int ty = 0; ty < ny; ++ty) {
+        for (int tx = 0; tx < nx; ++tx) {
+            if (cancel && cancel->load())
+                break;
+            // Core area of this tile (a fixed grid); words whose centre lies here belong to it.
+            const double cx0 = double(W) * tx / nx;
+            const double cx1 = double(W) * (tx + 1) / nx;
+            const double cy0 = double(H) * ty / ny;
+            const double cy1 = double(H) * (ty + 1) / ny;
+            const int x0 = qMax(0, int(cx0) - overlap);
+            const int y0 = qMax(0, int(cy0) - overlap);
+            const int tw = qMin(W, int(std::ceil(cx1)) + overlap) - x0;
+            const int th = qMin(H, int(std::ceil(cy1)) + overlap) - y0;
+
+            std::vector<uint8_t> buf(size_t(tw) * th, 255);
+            fz_pixmap *pix = nullptr;
+            fz_device *dev = nullptr;
+            fz_var(pix);
+            fz_var(dev);
+            bool rok = true;
+            fz_try(ctx)
+            {
+                fz_irect ib = fz_make_irect(x0, y0, x0 + tw, y0 + th);
+                pix = fz_new_pixmap_with_bbox_and_data(ctx, fz_device_gray(ctx), ib, nullptr, 0, buf.data());
+                fz_clear_pixmap_with_value(ctx, pix, 255);
+                dev = fz_new_draw_device(ctx, fz_identity, pix);
+                fz_matrix ctm = fz_concat(fz_translate(-bounds.x0, -bounds.y0), fz_scale(float(scale), float(scale)));
+                fz_run_display_list(ctx, list, dev, ctm, fz_rect_from_irect(ib), nullptr);
+                fz_close_device(ctx, dev);
+            }
+            fz_always(ctx)
+            {
+                fz_drop_device(ctx, dev);
+                fz_drop_pixmap(ctx, pix);
+            }
+            fz_catch(ctx)
+                rok = false;
+            if (!rok)
+                continue;
+            if (drawing && o.removeLines)
+                removeLongLines(buf, tw, th, qRound(dpi * 0.30)); // runs longer than 7.6 mm
+
+            // Collect the words of the last Recognize() call. rot: 0 or 90 (buffer rotated clockwise).
+            auto collect = [&](int rot, bool lineMode) {
+                std::unique_ptr<tesseract::ResultIterator> it(s.api->GetIterator());
+                if (!it)
+                    return;
+                do {
+                    std::unique_ptr<char[]> t(it->GetUTF8Text(tesseract::RIL_WORD));
+                    if (!t)
+                        continue;
+                    QString text = normalizeOcrText(QString::fromUtf8(t.get()));
+                    const int an = alnumCount(text);
+                    if (text.isEmpty() || an == 0)
+                        continue;
+                    const float conf = it->Confidence(tesseract::RIL_WORD);
+#ifdef ERA_OCR_DEBUG_BUILD
+                    if (qEnvironmentVariableIsSet("ERA_OCR_DEBUG"))
+                        qWarning("word rot=%d conf=%.0f '%s'", rot, conf, qPrintable(text));
+#endif
+                    float minConf = lineMode ? 20.0f : (rot ? 60.0f : (drawing ? 30.0f : 10.0f));
+                    if (looksLikeTag(text))
+                        minConf = lineMode ? 5.0f : (rot ? 35.0f : 10.0f);
+                    if (conf < minConf)
+                        continue;
+                    if (rot && (text.size() < 2 || an * 2 < text.size()))
+                        continue;
+                    int x1, y1, x2, y2;
+                    if (!it->BoundingBox(tesseract::RIL_WORD, &x1, &y1, &x2, &y2))
+                        continue;
+                    const QPointF corners[4] = { { double(x1), double(y1) }, { double(x2), double(y1) },
+                                                 { double(x2), double(y2) }, { double(x1), double(y2) } };
+                    QPolygonF dev;
+                    for (const QPointF &c : corners) {
+                        const QPointF u = unrotate(c, rot, tw, th);
+                        dev << QPointF(u.x() + x0, u.y() + y0);
+                    }
+                    const QPointF centre = dev.boundingRect().center();
+                    if (centre.x() < cx0 || centre.x() >= cx1 || centre.y() < cy0 || centre.y() >= cy1)
+                        continue;
+                    QPolygonF pq;
+                    for (const QPointF &d : dev)
+                        pq << QPointF(d.x() / scale + qb.x(), d.y() / scale + qb.y());
+                    Candidate c;
+                    c.w.text = text;
+                    c.w.quad = pq;
+                    c.w.confidence = conf;
+                    c.w.rotation = rot;
+                    c.box = pq.boundingRect();
+                    c.score = (conf + 5.0) * std::sqrt(double(an)) * (rot ? 0.95 : 1.0);
+                    cands.push_back(std::move(c));
+                } while (it->Next(tesseract::RIL_WORD));
+            };
+
+            if (drawing) {
+                // Engineering drawings: find text lines from glyph-sized connected components,
+                // then read each line on its own (much better than page layout analysis on P&IDs).
+                QVector<QRect> hLines, vLines;
+                findTextLines(buf, tw, th, dpi, &hLines);
+                int rw = 0, rh = 0;
+                std::vector<uint8_t> rbuf;
+                if (o.rotatedText) {
+                    // Vertical (bottom-to-top) text becomes horizontal in the clockwise-rotated tile.
+                    rbuf = rotateBuffer(buf, tw, th, 90, &rw, &rh);
+                    findTextLines(rbuf, rw, rh, dpi, &vLines);
+                }
+#ifdef ERA_OCR_DEBUG_BUILD
+                if (qEnvironmentVariableIsSet("ERA_OCR_DEBUG")) {
+                    QImage dbg(buf.data(), tw, th, tw, QImage::Format_Grayscale8);
+                    QImage col = dbg.convertToFormat(QImage::Format_RGB32);
+                    QPainter p(&col);
+                    p.setPen(QPen(Qt::red, 3));
+                    for (const QRect &r : hLines)
+                        p.drawRect(r);
+                    p.setPen(QPen(Qt::blue, 3));
+                    for (const QRect &r : vLines) // back to tile coordinates: (x', y') -> (y', th - x')
+                        p.drawRect(QRect(r.y(), th - (r.x() + r.width()), r.height(), r.width()));
+                    p.end();
+                    col.save(QStringLiteral("ocr_debug_p%1_t%2_%3.png").arg(pageNo).arg(tx).arg(ty));
+                    qWarning("tile %d,%d: %d horizontal, %d vertical lines", tx, ty, int(hLines.size()), int(vLines.size()));
+                }
+#endif
+                const int jobs = hLines.size() + vLines.size();
+                int done = 0;
+                s.api->SetPageSegMode(tesseract::PSM_SINGLE_LINE);
+                s.api->SetImage(buf.data(), tw, th, 1, tw);
+                s.api->SetSourceResolution(dpi);
+                for (const QRect &r : hLines) {
+                    if (cancel && cancel->load())
+                        break;
+                    const int pad = qMax(4, r.height() / 3);
+                    const QRect rr = r.adjusted(-pad, -pad, pad, pad).intersected(QRect(0, 0, tw, th));
+                    s.api->SetRectangle(rr.x(), rr.y(), rr.width(), rr.height());
+                    if (s.api->Recognize(nullptr) == 0)
+                        collect(0, true);
+                    if (pct && (++done % 32) == 0)
+                        pct(int(100.0 * (step + double(done) / qMax(1, jobs)) / (nx * ny)));
+                }
+                if (o.rotatedText && !vLines.isEmpty()) {
+                    s.api->SetImage(rbuf.data(), rw, rh, 1, rw);
+                    s.api->SetSourceResolution(dpi);
+                    for (const QRect &r : vLines) {
+                        if (cancel && cancel->load())
+                            break;
+                        const int pad = qMax(4, r.height() / 3);
+                        const QRect rr = r.adjusted(-pad, -pad, pad, pad).intersected(QRect(0, 0, rw, rh));
+                        s.api->SetRectangle(rr.x(), rr.y(), rr.width(), rr.height());
+                        if (s.api->Recognize(nullptr) == 0)
+                            collect(90, true);
+                        if (pct && (++done % 32) == 0)
+                            pct(int(100.0 * (step + double(done) / qMax(1, jobs)) / (nx * ny)));
+                    }
+                }
+                // Second opinion: Tesseract's own sparse-text layout on the whole tile. Overlaps with the
+                // line readings are resolved below by confidence.
+                if (!(cancel && cancel->load())) {
+                    s.api->SetPageSegMode(tesseract::PSM_SPARSE_TEXT);
+                    s.api->SetImage(buf.data(), tw, th, 1, tw);
+                    s.api->SetSourceResolution(dpi);
+                    if (s.api->Recognize(nullptr) == 0)
+                        collect(0, false);
+                }
+                ++step;
+                if (pct)
+                    pct(int(100.0 * step / (nx * ny)));
+            } else {
+                s.api->SetPageSegMode(tesseract::PSM_AUTO);
+                s.api->SetImage(buf.data(), tw, th, 1, tw);
+                s.api->SetSourceResolution(dpi);
+                if (s.api->Recognize(nullptr) == 0)
+                    collect(0, false);
+                ++step;
+                if (pct)
+                    pct(int(100.0 * step / (nx * ny)));
+            }
+        }
+    }
+    fz_drop_display_list(ctx, list);
+
+    // Resolve overlaps between orientations: keep the better-scoring reading.
+    std::sort(cands.begin(), cands.end(), [](const Candidate &a, const Candidate &b) { return a.score > b.score; });
+    std::vector<const Candidate *> kept;
+    kept.reserve(cands.size());
+    for (const Candidate &c : cands) {
+        bool clash = false;
+        for (const Candidate *k : kept) {
+            const QRectF in = k->box.intersected(c.box);
+            const double a = polyArea(in);
+            const double limit = k->w.rotation == c.w.rotation ? 0.5 : 0.35;
+            if (a > limit * qMin(polyArea(k->box), polyArea(c.box))) {
+                clash = true;
+                break;
+            }
+        }
+        if (!clash)
+            kept.push_back(&c);
+    }
+    // Write in reading order: orientation, then line, then position along the line.
+    std::sort(kept.begin(), kept.end(), [](const Candidate *a, const Candidate *b) {
+        if (a->w.rotation != b->w.rotation)
+            return a->w.rotation < b->w.rotation;
+        const QPointF ca = a->box.center(), cb = b->box.center();
+        if (a->w.rotation == 0) {
+            const double tol = 0.5 * qMin(a->box.height(), b->box.height());
+            if (std::abs(ca.y() - cb.y()) > tol)
+                return ca.y() < cb.y();
+            return ca.x() < cb.x();
+        }
+        const double tol = 0.5 * qMin(a->box.width(), b->box.width());
+        if (std::abs(ca.x() - cb.x()) > tol)
+            return ca.x() < cb.x();
+        return ca.y() > cb.y();
+    });
+    result.reserve(int(kept.size()));
+    for (const Candidate *k : kept)
+        result.push_back(k->w);
+    return result;
+}
+
+QVector<OcrWord> OcrEngine::recognizePage(fz_context *ctx, fz_document *doc, int page, const OcrOptions &o,
+                                          const std::atomic<bool> *cancel, QString *error,
+                                          const std::function<void(int)> &pct)
+{
+    std::lock_guard<std::mutex> lock(g_ocrMutex);
+    TessSession s(ctx, o);
+    if (!s.ok()) {
+        if (error)
+            *error = s.error;
+        return {};
+    }
+    return recognizeWithSession(s, ctx, doc, page, o, cancel, error, pct);
+}
+
+// ---------------------------------------------------------------------------
+// Invisible text layer
+
+static pdf_obj *createGlyphlessFont(fz_context *ctx, pdf_document *doc, const QString &tessdata)
+{
+    QByteArray ttf;
+    QFile f(tessdata + QStringLiteral("/pdf.ttf"));
+    if (f.open(QIODevice::ReadOnly))
+        ttf = f.readAll();
+    pdf_obj *type0 = nullptr;
+    fz_buffer *buf = nullptr;
+    fz_var(buf);
+    fz_var(type0);
+    fz_try(ctx)
+    {
+        if (ttf.isEmpty()) {
+            // Fallback: base-14 font; invisible text still searchable for Latin scripts.
+            pdf_obj *font = pdf_new_dict(ctx, doc, 4);
+            pdf_dict_put(ctx, font, PDF_NAME(Type), PDF_NAME(Font));
+            pdf_dict_put(ctx, font, PDF_NAME(Subtype), PDF_NAME(Type1));
+            pdf_dict_put_name(ctx, font, PDF_NAME(BaseFont), "Helvetica");
+            pdf_dict_put(ctx, font, PDF_NAME(Encoding), PDF_NAME(WinAnsiEncoding));
+            type0 = pdf_add_object_drop(ctx, doc, font);
+        } else {
+            // Glyph-less TrueType (same approach as Tesseract's PDF renderer): every CID maps to GID 1,
+            // ToUnicode is the identity, so CID == UTF-16 code unit.
+            buf = fz_new_buffer_from_copied_data(ctx, reinterpret_cast<const unsigned char *>(ttf.constData()),
+                                                 size_t(ttf.size()));
+            pdf_obj *ff = pdf_add_stream(ctx, doc, buf, nullptr, 0);
+            pdf_dict_put_int(ctx, ff, PDF_NAME(Length1), ttf.size());
+            fz_drop_buffer(ctx, buf);
+            buf = nullptr;
+
+            std::vector<unsigned char> map(2 * 65536);
+            for (size_t i = 0; i < 65536; ++i) {
+                map[2 * i] = 0;
+                map[2 * i + 1] = 1;
+            }
+            buf = fz_new_buffer_from_copied_data(ctx, map.data(), map.size());
+            pdf_obj *cidmap = pdf_add_stream(ctx, doc, buf, nullptr, 0);
+            fz_drop_buffer(ctx, buf);
+            buf = nullptr;
+
+            static const char *cmap =
+                "/CIDInit /ProcSet findresource begin\n12 dict begin\nbegincmap\n"
+                "/CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def\n"
+                "/CMapName /Adobe-Identity-UCS def\n/CMapType 2 def\n"
+                "1 begincodespacerange\n<0000> <FFFF>\nendcodespacerange\n"
+                "1 beginbfrange\n<0000> <FFFF> <0000>\nendbfrange\n"
+                "endcmap\nCMapName currentdict /CMap defineresource pop\nend\nend\n";
+            buf = fz_new_buffer_from_copied_data(ctx, reinterpret_cast<const unsigned char *>(cmap), strlen(cmap));
+            pdf_obj *tounicode = pdf_add_stream(ctx, doc, buf, nullptr, 0);
+            fz_drop_buffer(ctx, buf);
+            buf = nullptr;
+
+            pdf_obj *fd = pdf_new_dict(ctx, doc, 10);
+            pdf_dict_put(ctx, fd, PDF_NAME(Type), PDF_NAME(FontDescriptor));
+            pdf_dict_put_name(ctx, fd, PDF_NAME(FontName), "GlyphLessFont");
+            pdf_dict_put_int(ctx, fd, PDF_NAME(Flags), 5);
+            pdf_dict_put_rect(ctx, fd, PDF_NAME(FontBBox), fz_make_rect(0, 0, 500, 1000));
+            pdf_dict_put_int(ctx, fd, PDF_NAME(ItalicAngle), 0);
+            pdf_dict_put_int(ctx, fd, PDF_NAME(Ascent), 1000);
+            pdf_dict_put_int(ctx, fd, PDF_NAME(Descent), 0);
+            pdf_dict_put_int(ctx, fd, PDF_NAME(CapHeight), 1000);
+            pdf_dict_put_int(ctx, fd, PDF_NAME(StemV), 80);
+            pdf_dict_put(ctx, fd, PDF_NAME(FontFile2), ff);
+            pdf_obj *fdRef = pdf_add_object_drop(ctx, doc, fd);
+
+            pdf_obj *cid = pdf_new_dict(ctx, doc, 8);
+            pdf_dict_put(ctx, cid, PDF_NAME(Type), PDF_NAME(Font));
+            pdf_dict_put(ctx, cid, PDF_NAME(Subtype), PDF_NAME(CIDFontType2));
+            pdf_dict_put_name(ctx, cid, PDF_NAME(BaseFont), "GlyphLessFont");
+            pdf_obj *csi = pdf_dict_put_dict(ctx, cid, PDF_NAME(CIDSystemInfo), 3);
+            pdf_dict_put_string(ctx, csi, PDF_NAME(Registry), "Adobe", 5);
+            pdf_dict_put_string(ctx, csi, PDF_NAME(Ordering), "Identity", 8);
+            pdf_dict_put_int(ctx, csi, PDF_NAME(Supplement), 0);
+            pdf_dict_put(ctx, cid, PDF_NAME(FontDescriptor), fdRef);
+            pdf_dict_put_int(ctx, cid, PDF_NAME(DW), 500);
+            pdf_dict_put(ctx, cid, PDF_NAME(CIDToGIDMap), cidmap);
+            pdf_obj *cidRef = pdf_add_object_drop(ctx, doc, cid);
+
+            pdf_obj *t0 = pdf_new_dict(ctx, doc, 6);
+            pdf_dict_put(ctx, t0, PDF_NAME(Type), PDF_NAME(Font));
+            pdf_dict_put(ctx, t0, PDF_NAME(Subtype), PDF_NAME(Type0));
+            pdf_dict_put_name(ctx, t0, PDF_NAME(BaseFont), "GlyphLessFont");
+            pdf_dict_put(ctx, t0, PDF_NAME(Encoding), PDF_NAME(Identity_H));
+            pdf_obj *arr = pdf_dict_put_array(ctx, t0, PDF_NAME(DescendantFonts), 1);
+            pdf_array_push(ctx, arr, cidRef);
+            pdf_dict_put(ctx, t0, PDF_NAME(ToUnicode), tounicode);
+            type0 = pdf_add_object_drop(ctx, doc, t0);
+
+            pdf_drop_obj(ctx, ff);
+            pdf_drop_obj(ctx, cidmap);
+            pdf_drop_obj(ctx, tounicode);
+            pdf_drop_obj(ctx, fdRef);
+            pdf_drop_obj(ctx, cidRef);
+        }
+    }
+    fz_catch(ctx)
+    {
+        fz_drop_buffer(ctx, buf);
+        pdf_drop_obj(ctx, type0);
+        return nullptr;
+    }
+    return type0;
+}
+
+static bool writeLayer(fz_context *ctx, pdf_document *doc, int pageNo, const QVector<OcrWord> &words,
+                       pdf_obj *fontRef, bool unicodeFont, QString *error)
+{
+    if (words.isEmpty())
+        return true;
+    pdf_page *page = nullptr;
+    fz_buffer *buf = nullptr;
+    pdf_obj *q1 = nullptr;
+    pdf_obj *q2 = nullptr;
+    fz_var(page);
+    fz_var(buf);
+    fz_var(q1);
+    fz_var(q2);
+    bool ok = true;
+
+    // Prepare the word strings outside fz_try.
+    struct W { QByteArray hex; int units; fz_point ll, lr, ul; };
+    std::vector<W> ws;
+    ws.reserve(size_t(words.size()));
+    for (const OcrWord &w : words) {
+        W x;
+        if (unicodeFont) {
+            const QString t = w.text;
+            for (QChar c : t)
+                x.hex += QByteArray::number(c.unicode() | 0x10000, 16).mid(1).toUpper();
+            x.units = t.size();
+        } else {
+            const QByteArray l1 = w.text.toLatin1();
+            x.hex = l1.toHex().toUpper();
+            x.units = l1.size();
+        }
+        x.ul = fz_make_point(float(w.quad[0].x()), float(w.quad[0].y()));
+        x.lr = fz_make_point(float(w.quad[2].x()), float(w.quad[2].y()));
+        x.ll = fz_make_point(float(w.quad[3].x()), float(w.quad[3].y()));
+        if (x.units > 0)
+            ws.push_back(x);
+    }
+
+    fz_try(ctx)
+    {
+        page = pdf_load_page(ctx, doc, pageNo);
+        fz_rect mediabox;
+        fz_matrix pageCtm;
+        pdf_page_transform(ctx, page, &mediabox, &pageCtm);
+        const fz_matrix inv = fz_invert_matrix(pageCtm);
+
+        buf = fz_new_buffer(ctx, 4096);
+        fz_append_string(ctx, buf, "\nQ\nq\n% PDF ERA OCR text layer\nBT\n3 Tr\n");
+        for (const W &w : ws) {
+            const fz_point ll = fz_transform_point(w.ll, inv);
+            const fz_point lr = fz_transform_point(w.lr, inv);
+            const fz_point ul = fz_transform_point(w.ul, inv);
+            const float vx = lr.x - ll.x, vy = lr.y - ll.y;
+            const float ux = ul.x - ll.x, uy = ul.y - ll.y;
+            const float width = std::sqrt(vx * vx + vy * vy);
+            const float height = std::sqrt(ux * ux + uy * uy);
+            if (width < 0.1f || height < 0.1f)
+                continue;
+            const float c = vx / width, s = vy / width;
+            const float fs = height;
+            float tz = 100.0f * width / (w.units * 0.5f * fs);
+            if (!unicodeFont)
+                tz = 100.0f * width / (w.units * 0.55f * fs);
+            fz_append_printf(ctx, buf, "/FERAOCR %g Tf %g Tz %g %g %g %g %g %g Tm <%s> Tj\n", fs, tz, c, s, -s, c,
+                             ll.x, ll.y, w.hex.constData());
+        }
+        fz_append_string(ctx, buf, "ET\nQ\n");
+
+        pdf_obj *pageObj = page->obj;
+        // Resources / Font
+        pdf_obj *res = pdf_dict_get(ctx, pageObj, PDF_NAME(Resources));
+        if (!res) {
+            pdf_obj *inh = pdf_dict_get_inheritable(ctx, pageObj, PDF_NAME(Resources));
+            res = inh ? pdf_deep_copy_obj(ctx, inh) : pdf_new_dict(ctx, doc, 2);
+            pdf_dict_put_drop(ctx, pageObj, PDF_NAME(Resources), res);
+        }
+        pdf_obj *fonts = pdf_dict_get(ctx, res, PDF_NAME(Font));
+        if (!fonts)
+            fonts = pdf_dict_put_dict(ctx, res, PDF_NAME(Font), 2);
+        pdf_dict_puts(ctx, fonts, "FERAOCR", fontRef);
+
+        // Contents: [q-stream, original..., our stream]
+        fz_buffer *qb = fz_new_buffer_from_copied_data(ctx, reinterpret_cast<const unsigned char *>("q\n"), 2);
+        fz_try(ctx)
+            q1 = pdf_add_stream(ctx, doc, qb, nullptr, 0);
+        fz_always(ctx)
+            fz_drop_buffer(ctx, qb);
+        fz_catch(ctx)
+            fz_rethrow(ctx);
+        q2 = pdf_add_stream(ctx, doc, buf, nullptr, 0);
+        pdf_obj *contents = pdf_dict_get(ctx, pageObj, PDF_NAME(Contents));
+        pdf_obj *arr = pdf_new_array(ctx, doc, 4);
+        pdf_array_push(ctx, arr, q1);
+        if (pdf_is_array(ctx, contents)) {
+            const int n = pdf_array_len(ctx, contents);
+            for (int i = 0; i < n; ++i)
+                pdf_array_push(ctx, arr, pdf_array_get(ctx, contents, i));
+        } else if (contents) {
+            pdf_array_push(ctx, arr, contents);
+        }
+        pdf_array_push(ctx, arr, q2);
+        pdf_dict_put_drop(ctx, pageObj, PDF_NAME(Contents), arr);
+    }
+    fz_always(ctx)
+    {
+        pdf_drop_obj(ctx, q1);
+        pdf_drop_obj(ctx, q2);
+        fz_drop_buffer(ctx, buf);
+        fz_drop_page(ctx, reinterpret_cast<fz_page *>(page));
+    }
+    fz_catch(ctx)
+    {
+        ok = false;
+        if (error)
+            *error = lastError(ctx);
+    }
+    return ok;
+}
+
+bool OcrEngine::writeTextLayer(fz_context *ctx, pdf_document *doc, int page, const QVector<OcrWord> &words,
+                               const QString &tessdata, QString *error)
+{
+    pdf_obj *font = createGlyphlessFont(ctx, doc, tessdata);
+    if (!font) {
+        if (error)
+            *error = QStringLiteral("Cannot create OCR font");
+        return false;
+    }
+    const bool unicode = QFileInfo::exists(tessdata + QStringLiteral("/pdf.ttf"));
+    const bool ok = writeLayer(ctx, doc, page, words, font, unicode, error);
+    pdf_drop_obj(ctx, font);
+    return ok;
+}
+
+OcrReport OcrEngine::ocrFile(const QString &input, const QString &output, const OcrOptions &oIn,
+                             const std::atomic<bool> *cancel, const Progress &progress)
+{
+    OcrReport rep;
+    OcrOptions o = oIn;
+    if (o.tessdata.isEmpty())
+        o.tessdata = defaultTessdata();
+    const QString tmp = output + QStringLiteral(".era-tmp");
+    QFile::remove(tmp);
+    if (!QFile::copy(input, tmp)) {
+        rep.error = QStringLiteral("Cannot write next to %1").arg(output);
+        return rep;
+    }
+    QFile(tmp).setPermissions(QFile::ReadOwner | QFile::WriteOwner | QFile::ReadUser | QFile::WriteUser);
+
+    std::lock_guard<std::mutex> lock(g_ocrMutex);
+    fz_context *ctx = tctx();
+    fz_document *doc = nullptr;
+    const QByteArray tp = fzPath(tmp);
+    int n = 0;
+    fz_var(doc);
+    fz_try(ctx)
+    {
+        doc = fz_open_document(ctx, tp.constData());
+        n = fz_count_pages(ctx, doc);
+    }
+    fz_catch(ctx)
+    {
+        rep.error = lastError(ctx);
+        fz_drop_document(ctx, doc);
+        QFile::remove(tmp);
+        return rep;
+    }
+    pdf_document *pdf = pdf_specifics(ctx, doc);
+    if (!pdf) {
+        rep.error = QStringLiteral("OCR output requires a PDF file");
+        fz_drop_document(ctx, doc);
+        QFile::remove(tmp);
+        return rep;
+    }
+
+    QVector<int> pages = o.pages;
+    if (pages.isEmpty())
+        for (int i = 0; i < n; ++i)
+            pages << i;
+    rep.pagesTotal = pages.size();
+
+    pdf_obj *font = nullptr;
+    bool unicodeFont = QFileInfo::exists(o.tessdata + QStringLiteral("/pdf.ttf"));
+    {
+        std::unique_ptr<TessSession> session;
+        for (int idx = 0; idx < pages.size(); ++idx) {
+            const int p = pages[idx];
+            if (cancel && cancel->load()) {
+                rep.cancelled = true;
+                break;
+            }
+            if (p < 0 || p >= n)
+                continue;
+            if (progress)
+                progress(idx, pages.size(), 0, QStringLiteral("Page %1").arg(p + 1));
+            if (o.skipPagesWithText) {
+                int count = 0;
+                fz_page *pg = nullptr;
+                fz_var(pg);
+                fz_try(ctx)
+                {
+                    pg = fz_load_page(ctx, doc, p);
+                    QString t;
+                    extractPageContentText(ctx, pg, &t, nullptr);
+                    for (QChar c : t)
+                        if (c.isLetterOrNumber())
+                            ++count;
+                }
+                fz_always(ctx)
+                    fz_drop_page(ctx, pg);
+                fz_catch(ctx) {}
+                if (count >= 20) {
+                    ++rep.pagesSkipped;
+                    continue;
+                }
+            }
+            if (!session) {
+                session = std::make_unique<TessSession>(ctx, o);
+                if (!session->ok()) {
+                    rep.error = session->error;
+                    break;
+                }
+            }
+            QString err;
+            const QVector<OcrWord> words = recognizeWithSession(*session, ctx, doc, p, o, cancel, &err,
+                                                                [&](int pc) {
+                                                                    if (progress)
+                                                                        progress(idx, pages.size(), pc, QString());
+                                                                });
+            if (cancel && cancel->load()) {
+                rep.cancelled = true;
+                break;
+            }
+            if (!words.isEmpty()) {
+                if (!font)
+                    font = createGlyphlessFont(ctx, pdf, o.tessdata);
+                if (!font || !writeLayer(ctx, pdf, p, words, font, unicodeFont, &err)) {
+                    rep.error = err.isEmpty() ? QStringLiteral("Cannot write text layer") : err;
+                    break;
+                }
+                rep.wordsWritten += words.size();
+            }
+            ++rep.pagesDone;
+        }
+    }
+    pdf_drop_obj(ctx, font);
+
+    bool saved = false;
+    if (!rep.cancelled && rep.error.isEmpty() && rep.pagesDone > 0) {
+        pdf_write_options opts = pdf_default_write_options;
+        opts.do_compress = 1;
+        opts.do_incremental = 1;
+        fz_try(ctx)
+        {
+            if (!pdf_can_be_saved_incrementally(ctx, pdf))
+                fz_throw(ctx, FZ_ERROR_GENERIC, "incremental save not possible");
+            pdf_save_document(ctx, pdf, tp.constData(), &opts);
+            saved = true;
+        }
+        fz_catch(ctx)
+            saved = false;
+        if (!saved) {
+            const QByteArray tp2 = fzPath(tmp + QStringLiteral("2"));
+            opts.do_incremental = 0;
+            opts.do_garbage = 1;
+            fz_try(ctx)
+            {
+                pdf_save_document(ctx, pdf, tp2.constData(), &opts);
+                saved = true;
+            }
+            fz_catch(ctx)
+                rep.error = lastError(ctx);
+            fz_drop_document(ctx, doc);
+            doc = nullptr;
+            if (saved) {
+                QFile::remove(tmp);
+                QFile::rename(tmp + QStringLiteral("2"), tmp);
+            }
+        }
+    }
+    fz_drop_document(ctx, doc);
+
+    if (saved) {
+        if (QFileInfo::exists(output) && !QFile::remove(output)) {
+            rep.error = QStringLiteral("Cannot replace %1 (is it open in another program?)").arg(output);
+            rep.output = tmp;
+            return rep;
+        }
+        QFile::rename(tmp, output);
+        rep.output = output;
+        TextIndex::invalidate(output);
+    } else {
+        QFile::remove(tmp);
+        if (rep.error.isEmpty() && !rep.cancelled && rep.pagesDone == 0 && rep.pagesSkipped > 0)
+            rep.output.clear(); // nothing to do: every page already had text
+    }
+    if (progress)
+        progress(pages.size(), pages.size(), 100, QString());
+    return rep;
+}
+
+} // namespace era

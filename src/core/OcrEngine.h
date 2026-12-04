@@ -1,0 +1,66 @@
+// PDF ERA - OCR for scanned drawings: Tesseract LSTM, tiled high-resolution rendering,
+// multi-orientation passes and an invisible text layer written like Adobe Paper Capture.
+#pragma once
+
+#include "MuCore.h"
+
+#include <QString>
+#include <QStringList>
+#include <QVector>
+#include <QPolygonF>
+#include <atomic>
+#include <functional>
+
+namespace era {
+
+struct OcrOptions {
+    enum Mode { Fast, High, Drawing };
+    Mode mode = Drawing;
+    QString languages = QStringLiteral("eng");   // Tesseract codes joined by '+', e.g. "eng+ara"
+    QString tessdata;                            // folder with *.traineddata and pdf.ttf
+    QVector<int> pages;                          // 0-based; empty = all
+    bool skipPagesWithText = true;
+    bool removeLines = true;                     // drawing mode: drop long ruled lines before recognition
+    bool rotatedText = true;                     // drawing mode: also read 90 / 270 degree text
+    int dpi = 0;                                 // 0 = mode default
+};
+
+struct OcrWord {
+    QString text;
+    QPolygonF quad;    // page space: ul, ur, lr, ll (reading direction)
+    float confidence = 0;
+    int rotation = 0;  // 0, 90, 270
+};
+
+struct OcrReport {
+    int pagesTotal = 0;
+    int pagesDone = 0;
+    int pagesSkipped = 0;
+    int wordsWritten = 0;
+    bool cancelled = false;
+    QString error;
+    QString output;
+};
+
+class OcrEngine {
+public:
+    using Progress = std::function<void(int pageIndex, int pageCount, int percent, const QString &msg)>;
+
+    // Recognise one page of an open document (thread-safe; OCR runs one page at a time per process).
+    static QVector<OcrWord> recognizePage(fz_context *ctx, fz_document *doc, int page, const OcrOptions &o,
+                                          const std::atomic<bool> *cancel, QString *error,
+                                          const std::function<void(int)> &pct = {});
+
+    // Add invisible text for the words to a PDF page.
+    static bool writeTextLayer(fz_context *ctx, pdf_document *doc, int page, const QVector<OcrWord> &words,
+                               const QString &tessdata, QString *error);
+
+    // OCR a file and save the result to output (may equal input; written via a temporary file).
+    static OcrReport ocrFile(const QString &input, const QString &output, const OcrOptions &o,
+                             const std::atomic<bool> *cancel, const Progress &progress);
+
+    static QString defaultTessdata();
+    static QStringList availableLanguages(const QString &tessdata);
+};
+
+} // namespace era

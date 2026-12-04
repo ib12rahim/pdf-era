@@ -1,0 +1,199 @@
+name: Build PDF ERA (Windows)
+
+on:
+  push:
+    branches: [ main ]
+    tags: [ 'v*' ]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  MUPDF_VERSION: 1.28.7
+  QT_VERSION: 6.8.3
+
+jobs:
+  windows:
+    runs-on: windows-2022
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Read version
+        id: ver
+        shell: pwsh
+        run: |
+          $v = (Select-String -Path CMakeLists.txt -Pattern 'project\(PDFERA VERSION ([0-9.]+)').Matches[0].Groups[1].Value
+          "version=$v" >> $env:GITHUB_OUTPUT
+          Write-Host "PDF ERA version $v"
+
+      # ------------------------------------------------------------ MuPDF (cached)
+      - name: Cache MuPDF build
+        id: mupdf-cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            third_party/mupdf/include
+            third_party/mupdf/thirdparty/tesseract/include
+            third_party/mupdf/thirdparty/tesseract/tessdata/pdf.ttf
+            third_party/mupdf/thirdparty/leptonica/src
+            third_party/mupdf/scripts/tesseract
+            third_party/mupdf/source/fitz
+            mupdf-libs
+          key: mupdf-${{ env.MUPDF_VERSION }}-x64-v3
+
+      - name: Get MuPDF source
+        if: steps.mupdf-cache.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          git clone --depth 1 --branch $env:MUPDF_VERSION --recurse-submodules --shallow-submodules https://github.com/ArtifexSoftware/mupdf.git third_party/mupdf
+
+      - name: Set up MSBuild
+        uses: microsoft/setup-msbuild@v2
+
+      - name: Build MuPDF (static, with Tesseract)
+        if: steps.mupdf-cache.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          msbuild third_party/mupdf/platform/win32/mupdf.sln /t:libmupdf /m `
+            /p:Configuration=Release /p:Platform=x64 /p:PlatformToolset=v143 /p:WindowsTargetPlatformVersion=10.0 `
+            /p:WholeProgramOptimization=false /v:minimal
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          New-Item -ItemType Directory -Force mupdf-libs | Out-Null
+          Get-ChildItem third_party/mupdf/platform/win32 -Recurse -Filter *.lib |
+            Where-Object { $_.FullName -match '\\x64\\Release\\' } |
+            ForEach-Object { Copy-Item $_.FullName mupdf-libs/ -Force; Write-Host $_.Name }
+
+      # ------------------------------------------------------------ Qt
+      - name: Install Qt
+        uses: jurplel/install-qt-action@v4
+        with:
+          version: ${{ env.QT_VERSION }}
+          arch: win64_msvc2022_64
+          cache: true
+
+      # ------------------------------------------------------------ OCR language data
+      - name: Download OCR models (English, Arabic)
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force tessdata | Out-Null
+          foreach ($l in @('eng','ara')) {
+            Invoke-WebRequest -Uri "https://github.com/tesseract-ocr/tessdata_best/raw/main/$l.traineddata" -OutFile "tessdata/$l.traineddata"
+          }
+          Copy-Item third_party/mupdf/thirdparty/tesseract/tessdata/pdf.ttf tessdata/
+          Get-ChildItem tessdata | Format-Table Name, Length
+
+      # ------------------------------------------------------------ PDF ERA
+      - name: Configure
+        shell: pwsh
+        run: |
+          cmake -S . -B build -G "Visual Studio 17 2022" -A x64 `
+            -DMUPDF_DIR="${{ github.workspace }}/third_party/mupdf" `
+            -DMUPDF_LIBDIR="${{ github.workspace }}/mupdf-libs"
+
+      - name: Build
+        shell: pwsh
+        run: cmake --build build --config Release --parallel
+
+      - name: Package
+        shell: pwsh
+        run: |
+          $v = "${{ steps.ver.outputs.version }}"
+          $app = "dist/PDF-ERA"
+          New-Item -ItemType Directory -Force $app | Out-Null
+          Copy-Item build/Release/PDF-ERA.exe $app/
+          Copy-Item build/Release/era-cli.exe $app/
+          windeployqt --release --no-translations --no-system-d3d-compiler --no-opengl-sw --no-compiler-runtime `
+            --dir $app $app/PDF-ERA.exe
+          windeployqt --release --no-translations --no-system-d3d-compiler --no-opengl-sw --no-compiler-runtime `
+            --dir $app $app/era-cli.exe
+          # Visual C++ runtime next to the exe (app-local), so no separate redistributable is needed.
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath
+          $crt = Get-ChildItem "$vs\VC\Redist\MSVC" -Recurse -Filter "vcruntime140.dll" |
+                 Where-Object { $_.FullName -match '\\x64\\Microsoft\.VC14\d\.CRT\\' } | Select-Object -First 1
+          if ($crt) { Copy-Item (Join-Path $crt.DirectoryName '*.dll') $app/; Write-Host "CRT from $($crt.DirectoryName)" }
+          else { Write-Warning "VC++ runtime not found; installer will rely on the system copy" }
+          New-Item -ItemType Directory -Force $app/tessdata | Out-Null
+          Copy-Item tessdata/* $app/tessdata/
+          Copy-Item LICENSE, README.md, THIRD-PARTY-NOTICES.md $app/
+          # Symbols are kept as a separate artifact, never shipped.
+          New-Item -ItemType Directory -Force dist/symbols | Out-Null
+          Copy-Item build/Release/*.pdb dist/symbols/ -ErrorAction SilentlyContinue
+          # Portable zip: the "portable" marker keeps settings and caches beside the exe.
+          New-Item -ItemType Directory -Force dist/portable | Out-Null
+          Copy-Item -Recurse $app dist/portable/PDF-ERA
+          New-Item -ItemType File dist/portable/PDF-ERA/portable | Out-Null
+          Compress-Archive -Path dist/portable/PDF-ERA -DestinationPath "dist/PDF-ERA-Portable-$v.zip"
+
+      - name: Smoke tests (CLI on sample files)
+        shell: pwsh
+        run: |
+          $cli = "dist/PDF-ERA/era-cli.exe"
+          & $cli info tests/data/sample.pdf
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          & $cli render tests/data/sample.pdf 1 1.0 dist/render-p1.png
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          $s = & $cli search tests/data/sample.pdf "*-PR-02?"
+          $s
+          if (-not ($s -match 'TOTAL [1-9]')) { Write-Error "search found nothing"; exit 1 }
+          $s = & $cli search tests/data/sample.pdf "PROCESS LINE, MAJOR"
+          $s
+          if (-not ($s -match '\[comment\]')) { Write-Error "SHX comment text not found"; exit 1 }
+          & $cli ocr tests/data/scan.pdf dist/scan_OCR.pdf --lang eng --mode drawing --tessdata dist/PDF-ERA/tessdata
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          $s = & $cli search dist/scan_OCR.pdf "200-HV-01??"
+          $s
+          if (-not ($s -match 'TOTAL [1-9]')) { Write-Error "OCR text not searchable"; exit 1 }
+
+      - name: UI screenshot
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          $env:ERA_SCREENSHOT = "${{ github.workspace }}/dist/ui-screenshot.png"
+          $env:ERA_SCREENSHOT_DELAY = "6000"
+          $p = Start-Process dist/PDF-ERA/PDF-ERA.exe -ArgumentList "--new-window", "tests/data/sample.pdf" -PassThru
+          if (-not $p.WaitForExit(60000)) { $p.Kill() }
+
+      - name: Installer (Inno Setup)
+        shell: pwsh
+        run: |
+          if (-not (Get-Command iscc -ErrorAction SilentlyContinue)) {
+            $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+            if (-not (Test-Path $iscc)) { choco install innosetup -y --no-progress | Out-Null }
+          }
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          & $iscc /DMyAppVersion=${{ steps.ver.outputs.version }} /DSourceDir="${{ github.workspace }}\dist\PDF-ERA" `
+            /O"${{ github.workspace }}\dist" installer/pdf-era.iss
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Upload installer
+        uses: actions/upload-artifact@v4
+        with:
+          name: PDF-ERA-Setup-${{ steps.ver.outputs.version }}
+          path: dist/PDF-ERA-Setup-*.exe
+
+      - name: Upload portable
+        uses: actions/upload-artifact@v4
+        with:
+          name: PDF-ERA-Portable-${{ steps.ver.outputs.version }}
+          path: dist/PDF-ERA-Portable-*.zip
+
+      - name: Upload test outputs and symbols
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-outputs-and-symbols
+          path: |
+            dist/symbols
+            dist/render-p1.png
+            dist/scan_OCR.pdf
+            dist/ui-screenshot.png
+
+      - name: Publish release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/PDF-ERA-Setup-*.exe
+            dist/PDF-ERA-Portable-*.zip

@@ -1,0 +1,8 @@
+build/
+dist/
+third_party/
+mupdf-libs/
+tessdata/
+*.user
+*.idx
+.vs/
