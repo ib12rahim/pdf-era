@@ -8,6 +8,8 @@
 #include "Icons.h"
 #include "../core/TextIndex.h"
 
+#include <cmath>
+#include <algorithm>
 #include <QAction>
 #include <QActionGroup>
 #include <QApplication>

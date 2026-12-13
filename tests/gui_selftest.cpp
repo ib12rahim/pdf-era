@@ -20,7 +20,12 @@
 #include <QMessageBox>
 #include <QPushButton>
 #include <QListView>
+#include <QLineEdit>
+#include <QComboBox>
+#include <QDoubleSpinBox>
+#include <QMenu>
 #include <QTimer>
+#include <QDate>
 #include <functional>
 #include "ui/Panes.h"
 #include "ui/CommentPanes.h"
@@ -367,6 +372,108 @@ int main(int argc, char **argv)
     QTest::qWait(150);
     DocPtr last = PdfDocument::open(file, &err);
     check(last && last->contentText(tctx(), 0).text.contains(QStringLiteral("PROCESS LINE, MINOR")), "edited text saved");
+
+    // ---------------------------------------------------------------- Phase 4: P&ID tools
+    auto annotsOf = [&](std::function<bool(const AnnotInfo &)> pred) {
+        QVector<AnnotInfo> out;
+        for (const auto &x : v->document()->annotations(0))
+            if (pred(x))
+                out << x;
+        return out;
+    };
+    v->setZoom(1.0);
+    v->goToPoint(0, QPointF(420, 260), true);
+    QTest::qWait(200);
+    w.activateWindow();
+    // 16. A new set through the dialog becomes the active set.
+    whenModal([](QWidget *m) {
+        if (auto *e = m->findChild<QLineEdit *>())
+            e->setText(QStringLiteral("TP-21-001"));
+        if (auto *d = qobject_cast<QDialog *>(m))
+            d->accept();
+    });
+    if (QAction *a = action("New Set"))
+        a->trigger();
+    QTest::qWait(200);
+    // 17. Line highlight in the set colour.
+    if (QAction *a = action("Line Highlight"))
+        a->trigger();
+    QTest::mouseClick(vp, Qt::LeftButton, Qt::NoModifier, at(120, 520));
+    QTest::mouseMove(vp, at(300, 522));
+    QTest::mouseClick(vp, Qt::LeftButton, Qt::ShiftModifier, at(300, 522));
+    QTest::mouseMove(vp, at(302, 600));
+    QTest::mouseDClick(vp, Qt::LeftButton, Qt::ShiftModifier, at(302, 600));
+    QTest::qWait(200);
+    const auto hl = annotsOf([](const AnnotInfo &x) { return x.set == QLatin1String("TP-21-001") && x.kind == AnnotKind::Polyline; });
+    check(hl.size() == 1 && qAbs(hl.first().style.width - 8) < 0.1 && qAbs(hl.first().style.opacity - 0.45) < 0.01,
+          "line highlight joins the active set with the highlighter style");
+    // 18. Limit flag labelled with the set.
+    if (QAction *a = action("Limit Flag"))
+        a->trigger();
+    QTest::mouseClick(vp, Qt::LeftButton, Qt::NoModifier, at(420, 470));
+    QTest::qWait(200);
+    const auto fl = annotsOf([](const AnnotInfo &x) { return x.icon == QLatin1String(kEraLimitFlag); });
+    check(fl.size() == 1 && fl.first().contents == QLatin1String("TP-21-001") && fl.first().set == QLatin1String("TP-21-001"),
+          "limit flag carries the set name");
+    // 19. Legend.
+    if (QAction *a = action("Insert Legend"))
+        a->trigger();
+    QTest::qWait(200);
+    check(annotsOf([](const AnnotInfo &x) { return x.icon == QLatin1String(kEraLegend); }).size() == 1, "legend inserted");
+    // 20. Scale 1:100 in metres, then a 100 mm (paper) distance reads 10.00 m.
+    v->clearAnnotSelection();
+    whenModal([](QWidget *m) {
+        for (auto *sp : m->findChildren<QDoubleSpinBox *>())
+            if (sp->prefix().startsWith(QLatin1String("1 :")))
+                sp->setValue(100);
+        for (auto *cb : m->findChildren<QComboBox *>())
+            if (cb->findText(QStringLiteral("m")) >= 0)
+                cb->setCurrentText(QStringLiteral("m"));
+        if (auto *d = qobject_cast<QDialog *>(m))
+            d->accept();
+    });
+    if (QAction *a = action("Scale"))
+        a->trigger();
+    QTest::qWait(200);
+    if (QAction *a = action("Distance"))
+        a->trigger();
+    const double mm100 = 100 / 25.4 * 72;
+    QTest::mousePress(vp, Qt::LeftButton, Qt::NoModifier, at(150, 650));
+    QTest::mouseMove(vp, at(150 + mm100 / 2, 650));
+    QTest::mouseMove(vp, at(150 + mm100, 650));
+    QTest::mouseRelease(vp, Qt::LeftButton, Qt::NoModifier, at(150 + mm100, 650));
+    QTest::qWait(200);
+    const auto ds = annotsOf([](const AnnotInfo &x) { return x.kind == AnnotKind::Distance; });
+    check(ds.size() == 1 && ds.first().contents.startsWith(QLatin1String("10.0")) && ds.first().contents.endsWith(QLatin1String(" m")),
+          qPrintable(QStringLiteral("distance at 1:100 reads ~10 m ('%1')").arg(ds.isEmpty() ? QString() : ds.first().contents)));
+    // 21. Text stamp from the library, with name and date filled in.
+    QAction *stampAct = action("Stamp");
+    QAction *tpa = nullptr;
+    if (stampAct && stampAct->menu())
+        for (QAction *a : stampAct->menu()->actions())
+            if (a->text().startsWith(QLatin1String("TEST PACK APPROVED")))
+                tpa = a;
+    check(tpa != nullptr, "stamp library has TEST PACK APPROVED");
+    if (tpa)
+        tpa->trigger();
+    QTest::mouseClick(vp, Qt::LeftButton, Qt::NoModifier, at(700, 560));
+    QTest::qWait(200);
+    const auto ts = annotsOf([](const AnnotInfo &x) { return x.icon == QLatin1String(kEraTextStamp); });
+    check(ts.size() == 1 && ts.first().contents.startsWith(QLatin1String("TEST PACK APPROVED\n"))
+              && ts.first().contents.contains(QDate::currentDate().toString(QStringLiteral("dd/MM/yyyy"))),
+          qPrintable(QStringLiteral("text stamp placed with the date ('%1')").arg(ts.isEmpty() ? QString() : ts.first().contents)));
+    v->clearAnnotSelection();
+    v->goToPoint(0, QPointF(450, 400), true);
+    QTest::qWait(500);
+    if (rb)
+        rb->setCurrentTab(5);
+    QTest::qWait(300);
+    w.grab().save(out + QStringLiteral("/13_pid_tab.png"));
+
+    if (QAction *a = action("Save"))
+        a->trigger();
+    QTest::qWait(150);
+    check(!v->document()->isModified(), "P&ID markups saved");
 
     // 15. Printable comment summary.
     if (auto *cp = w.findChild<CommentsPane *>()) {

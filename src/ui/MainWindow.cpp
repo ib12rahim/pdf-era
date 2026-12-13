@@ -71,6 +71,7 @@ MainWindow::MainWindow(QWidget *parent)
     buildCommentActions();
     buildCentral();
     buildEditActions();
+    buildPidActions();
     buildRibbon();
     buildStatusBar();
     buildStartPage();
@@ -720,6 +721,8 @@ void MainWindow::buildRibbon()
     organize->addSmallColumn({ aUndo, aRedo, aSave });
     organize->finish();
 
+    buildPidTab();
+
     // Convert.
     RibbonPage *convert = m_ribbon->addTab(tr("Convert"));
     convert->beginGroup(tr("OCR"));
@@ -1206,6 +1209,9 @@ bool MainWindow::openFile(const QString &pathIn, int page, double zoom)
     connect(v, &PageView::statusMessage, this, [this](const QString &m) { statusBar()->showMessage(m, 6000); });
     v->setKeepTool(aKeepTool->isChecked());
     v->document()->setAuthor(QSettings().value(QStringLiteral("comments/author"), qEnvironmentVariable("USERNAME", qEnvironmentVariable("USER"))).toString());
+    loadScales(v);
+    v->setActiveSet(m_activeSetName, m_activeSetColor);
+    applyStampChoice(v);
     connect(v, &PageView::areaPicked, this, [this, v](int mode, int page, const QRectF &r) { onAreaPicked(v, mode, page, r); });
     connect(v, &PageView::commentToolDone, this, [this, v] {
         if (v == currentView())
@@ -1498,6 +1504,8 @@ void MainWindow::onTabChanged(int)
         if (auto *x = qobject_cast<DocTab *>(m_tabs->widget(i)))
             open << x->document()->path();
     m_search->setOpenDocumentPaths(open);
+    refreshSetCombo();
+    updateScaleLabel();
     if (t) {
         PageView *v = t->view();
         // Sync tool and layout buttons with this view.
@@ -1571,9 +1579,15 @@ void MainWindow::updateActions()
     aSummarize->setEnabled(editable);
     for (QAction *a : { aImportComments, aExportComments, aSummaryPdf, aFlatten, aInsertBlank, aInsertFile, aDeletePages,
                         aExtractPages, aRotPagesL, aRotPagesR, aMovePages })
-        a->setEnabled(editable);
+        if (a)
+            a->setEnabled(editable);
     for (auto it = m_areaActs.cbegin(); it != m_areaActs.cend(); ++it)
         it.key()->setEnabled(editable);
+    for (QAction *a : { aCalibrate, aNewSet, aInsertLegend, aUpdateLegend })
+        if (a)
+            a->setEnabled(editable);
+    if (aAssignSet)
+        aAssignSet->setEnabled(sel && !m_activeSetName.isEmpty());
     aPaneComments->setEnabled(has);
     m_pageEdit->setEnabled(has);
     m_zoomCombo->setEnabled(has);
@@ -1596,6 +1610,7 @@ void MainWindow::onPageChanged(int page)
         return;
     m_pageEdit->setText(v->document()->pageLabel(page));
     m_pageCount->setText(QStringLiteral("/ %1").arg(v->document()->pageCount()));
+    updateScaleLabel();
 }
 
 void MainWindow::onViewChanged()

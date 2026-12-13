@@ -6,6 +6,16 @@ namespace era {
 
 // Draws PDF ERA's own appearance for standard review stamps (upright on rotated pages).
 void writeStampAppearance(fz_context *ctx, pdf_annot *a);
+// Measurement comments: write /Measure (scale = real units per point).
+void writeMeasure(fz_context *ctx, pdf_obj *annot, double scale, const QString &unit);
+// Image stamp: stores the image (/ERAImage) for PDF ERA's own appearance.
+void setStampImage(fz_context *ctx, pdf_annot *a, const QString &file);
+// PDF ERA's custom stamps (ERA_*): true when the appearance was written.
+bool writeEraStampAppearance(fz_context *ctx, pdf_annot *a);
+// Measurement comments: recompute the value and caption from the geometry (before pdf_update_annot) and
+// add the label of perimeters and areas to the appearance (after).
+void remeasure(fz_context *ctx, pdf_annot *a);
+void labelMeasurement(fz_context *ctx, pdf_annot *a);
 // pdf_update_annot that keeps a standard stamp's drawn box and writes its appearance.
 void updateAnnot(fz_context *ctx, pdf_annot *a);
 

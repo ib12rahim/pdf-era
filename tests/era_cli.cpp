@@ -309,6 +309,165 @@ int main(int argc, char **argv)
         return fails ? 1 : 0;
     }
 
+    // pid-selftest <in> <out>: measurement, highlight sets and legend, limit flags, text and image stamps.
+    if (cmd == QLatin1String("pid-selftest") && a.size() >= 4) {
+        QFile::remove(a[3]);
+        QFile::copy(a[2], a[3]);
+        QFile(a[3]).setPermissions(QFile::ReadOwner | QFile::WriteOwner);
+        QString err;
+        DocPtr d = PdfDocument::open(a[3], &err);
+        if (!d)
+            return 2;
+        d->setAuthor(QStringLiteral("PDF ERA test"));
+        int fails = 0;
+        auto check = [&](bool ok, const QString &what) {
+            printf("%s %s\n", ok ? "PASS" : "FAIL", qPrintable(what));
+            if (!ok)
+                ++fails;
+        };
+        auto find = [&](int page, int obj) {
+            for (const auto &x : d->annotations(page, true))
+                if (x.obj == obj)
+                    return x;
+            return AnnotInfo();
+        };
+        auto countColour = [&](int page, QRectF r, auto pred) {
+            DisplayListPtr dl = d->displayList(tctx(), page);
+            const QRectF b = d->pageBounds(page);
+            const QImage img = PdfDocument::renderArea(tctx(), dl.get(), b, 1.0, 0,
+                                                       QRect(int(r.left() - b.left()), int(r.top() - b.top()), int(r.width()), int(r.height())));
+            int n = 0;
+            for (int y = 0; y < img.height(); ++y)
+                for (int x = 0; x < img.width(); ++x)
+                    n += pred(img.pixelColor(x, y)) ? 1 : 0;
+            return n;
+        };
+        auto red = [](QColor c) { return c.red() > 180 && c.green() < 90 && c.blue() < 90; };
+        auto blue = [](QColor c) { return c.blue() > 180 && c.red() < 90; };
+        auto green = [](QColor c) { return c.green() > 150 && c.red() < 80 && c.blue() < 80; };
+        auto make = [&](AnnotKind k, QVector<QPointF> pts, QColor col = QColor(0, 0, 255)) {
+            AnnotInfo i;
+            i.page = 0;
+            i.kind = k;
+            i.points = pts;
+            i.style.color = col;
+            i.style.width = 1.5;
+            i.measureScale = 0.01; // 1 pt = 10 mm
+            i.measureUnit = QStringLiteral("m");
+            if (k == AnnotKind::Distance)
+                i.style.startEnd = i.style.endEnd = PDF_ANNOT_LE_OPEN_ARROW;
+            return d->createAnnot(i, &err);
+        };
+        // 1. Measurement.
+        const int dist = make(AnnotKind::Distance, { QPointF(100, 600), QPointF(400, 600) });
+        AnnotInfo di = find(0, dist);
+        check(di.kind == AnnotKind::Distance && di.contents == QLatin1String("3.00 m") && qAbs(di.measureScale - 0.01) < 1e-6,
+              QStringLiteral("distance 300 pt at 1 pt = 10 mm reads 3.00 m ('%1')").arg(di.contents));
+        di.points = { QPointF(100, 600), QPointF(100, 200) };
+        d->setAnnotGeometry(di);
+        check(find(0, dist).contents == QLatin1String("4.00 m"), QStringLiteral("value follows the geometry ('%1')").arg(find(0, dist).contents));
+        const int per = make(AnnotKind::Perimeter, { QPointF(500, 600), QPointF(600, 600), QPointF(600, 700) });
+        check(find(0, per).contents == QLatin1String("2.00 m") && find(0, per).kind == AnnotKind::Perimeter,
+              QStringLiteral("perimeter reads 2.00 m ('%1')").arg(find(0, per).contents));
+        const int area = make(AnnotKind::Area, { QPointF(700, 500), QPointF(800, 500), QPointF(800, 600), QPointF(700, 600) });
+        check(find(0, area).contents == QString::fromUtf8("1.00 m²"), QStringLiteral("area reads 1.00 m2 ('%1')").arg(find(0, area).contents));
+        check(d->setMeasureScale(0, { area }, 0.02, QStringLiteral("m")) && find(0, area).contents == QString::fromUtf8("4.00 m²"),
+              QStringLiteral("recalibrated area reads 4.00 m2 ('%1')").arg(find(0, area).contents));
+        check(countColour(0, QRectF(730, 535, 45, 30), [](QColor c) { return c.red() < 120 && c.green() < 120 && c.blue() > 100; }) > 10,
+              QStringLiteral("area label drawn on the page"));
+
+        // 2. Highlight sets and legend.
+        AnnotInfo hl;
+        hl.page = 0;
+        hl.kind = AnnotKind::Polyline;
+        hl.points = { QPointF(100, 300), QPointF(300, 300), QPointF(300, 380) };
+        hl.style.color = QColor(230, 30, 30);
+        hl.style.width = 6;
+        hl.style.opacity = 0.5;
+        hl.set = QStringLiteral("TP-21-001");
+        const int h1 = d->createAnnot(hl, &err);
+        hl.points = { QPointF(320, 300), QPointF(480, 300) };
+        hl.style.color = QColor(30, 60, 230);
+        hl.set = QStringLiteral("TP-21-002");
+        const int h2 = d->createAnnot(hl, &err);
+        check(find(0, h1).set == QLatin1String("TP-21-001") && find(0, h1).subject == QLatin1String("Polyline") ? true : find(0, h1).set == QLatin1String("TP-21-001"),
+              QStringLiteral("set stored on the comment"));
+        const QVector<LegendRow> rows = d->setsOnPage(0);
+        check(rows.size() == 2 && rows[0].name == QLatin1String("TP-21-001") && rows[1].name == QLatin1String("TP-21-002"),
+              QStringLiteral("sets on page: %1").arg(rows.size()));
+        const QRectF lbox(850, 60, 220, 80);
+        const int leg = d->createLegend(0, lbox, QStringLiteral("TEST PACKS"), rows, &err);
+        const AnnotInfo li = find(0, leg);
+        check(leg > 0 && li.icon == QLatin1String(kEraLegend), QStringLiteral("legend created %1").arg(err));
+        check(countColour(0, lbox, red) > 20 && countColour(0, lbox, blue) > 20, QStringLiteral("legend shows both set colours"));
+        AnnotInfo third;
+        third.page = 0;
+        third.kind = AnnotKind::Rectangle;
+        third.rect = QRectF(100, 420, 80, 40);
+        third.style.color = QColor(0, 0, 0);
+        const int h3 = d->createAnnot(third, &err);
+        check(d->assignSet(0, { h3 }, QStringLiteral("SYS-30"), QColor(0, 160, 60)) && find(0, h3).set == QLatin1String("SYS-30")
+                  && find(0, h3).style.color == QColor(0, 160, 60),
+              QStringLiteral("assign an existing comment to a set"));
+        check(d->updateLegend(0, leg, QStringLiteral("TEST PACKS"), d->setsOnPage(0)) && find(0, leg).rect.height() > lbox.height() + 10,
+              QStringLiteral("legend grows with a third set (%1)").arg(find(0, leg).rect.height()));
+        check(countColour(0, find(0, leg).rect, green) > 20, QStringLiteral("updated legend shows the new set"));
+
+        // 3. System limit flag, text stamp and image stamp.
+        auto stamp = [&](const char *icon, QRectF r, QString contents, QColor col, QString image = QString()) {
+            AnnotInfo s;
+            s.page = 0;
+            s.kind = AnnotKind::Stamp;
+            s.icon = QString::fromLatin1(icon);
+            s.rect = r;
+            s.contents = contents;
+            s.style.color = col;
+            s.stampImage = image;
+            return d->createAnnot(s, &err);
+        };
+        const QRectF fr(500, 250, 60, 50);
+        const int flag = stamp(kEraLimitFlag, fr, QStringLiteral("SL-1"), QColor(220, 20, 20));
+        check(flag > 0 && countColour(0, fr, red) > 50, QStringLiteral("limit flag drawn %1").arg(err));
+        const QRectF tr(850, 400, 200, 80);
+        const int ts = stamp(kEraTextStamp, tr, QStringLiteral("TEST PACK APPROVED\nI. Fareed\n13/12/2026"), QColor(220, 20, 20));
+        check(ts > 0 && qAbs(find(0, ts).rect.width() - 200) < 1 && countColour(0, tr, red) > 200, QStringLiteral("text stamp keeps its box and draws"));
+        QImage gimg(60, 30, QImage::Format_ARGB32);
+        gimg.fill(QColor(0, 200, 0));
+        const QString gpath = QFileInfo(a[3]).absolutePath() + QStringLiteral("/era_sig.png");
+        gimg.save(gpath);
+        const QRectF ir(850, 520, 120, 60);
+        const int is = stamp(kEraImageStamp, ir, QString(), QColor(), gpath);
+        check(is > 0 && countColour(0, ir.adjusted(10, 10, -10, -10), green) > 1000, QStringLiteral("image stamp drawn %1").arg(err));
+        d->translateAnnots(0, { ts }, QPointF(0, 100));
+        check(countColour(0, tr.translated(0, 100), red) > 200, QStringLiteral("moved text stamp redrawn"));
+
+        // 4. Rotated page: stamps stay upright and keep the drawn box.
+        d->rotatePages({ 1 }, 90);
+        AnnotInfo rs;
+        rs.page = 1;
+        rs.kind = AnnotKind::Stamp;
+        rs.icon = QString::fromLatin1(kEraTextStamp);
+        rs.rect = QRectF(100, 100, 240, 70);
+        rs.contents = QStringLiteral("MC ACCEPTED");
+        rs.style.color = QColor(20, 120, 20);
+        const int rso = d->createAnnot(rs, &err);
+        const AnnotInfo rsi = [&] { for (const auto &x : d->annotations(1)) if (x.obj == rso) return x; return AnnotInfo(); }();
+        check(rsi.rect.width() > rsi.rect.height() && rsi.rotation == 90, QStringLiteral("text stamp on rotated page upright (%1 x %2)")
+                                                                              .arg(rsi.rect.width()).arg(rsi.rect.height()));
+
+        // 5. Save, check, reopen.
+        check(d->save(QString(), true, &err), QStringLiteral("save %1").arg(err));
+        DocPtr r = PdfDocument::open(a[3], &err);
+        bool distOk = false, legOk = false;
+        for (const auto &x : r->annotations(0)) {
+            distOk = distOk || (x.kind == AnnotKind::Distance && x.contents == QLatin1String("4.00 m") && qAbs(x.measureValue - 4) < 0.01);
+            legOk = legOk || x.icon == QLatin1String(kEraLegend);
+        }
+        check(distOk && legOk, QStringLiteral("measurements and legend survive save"));
+        printf("FAILS %d\n", fails);
+        return fails ? 1 : 0;
+    }
+
     // edit-selftest <in> <out>: comment rotation, rotated stamps, XFDF, flatten, page and content editing.
     if (cmd == QLatin1String("edit-selftest") && a.size() >= 4) {
         QFile::remove(a[3]);

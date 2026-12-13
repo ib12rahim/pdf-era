@@ -36,8 +36,17 @@ enum class AnnotKind {
     AreaHighlight, // Square, filled, multiply blend (Foxit "Area Highlight")
     Stamp,
     FileAttachment,
-    Other
+    Other,
+    Distance,      // Line /IT /LineDimension with /Measure and a caption
+    Perimeter,     // PolyLine /IT /PolyLineDimension
+    Area           // Polygon /IT /PolygonDimension
 };
+
+// Custom stamps drawn by PDF ERA (stamp /Name values).
+inline const char *kEraTextStamp = "ERA_Text";     // text lines from /Contents (first line bold)
+inline const char *kEraImageStamp = "ERA_Image";   // image in /ERAImage
+inline const char *kEraLimitFlag = "ERA_Limit";    // system limit flag, label from /Contents
+inline const char *kEraLegend = "ERA_Legend";      // legend table from /ERALegend
 
 // Which AnnotStyle fields a style change applies.
 enum StyleField {
@@ -83,6 +92,18 @@ struct AnnotInfo {
     bool hidden = false;         // /F Hidden (e.g. AutoCAD SHX text)
     bool reply = false;          // a reply note in a thread (not drawn on its own)
     double rotation = 0;         // degrees, for FreeText / Stamp (/Rotate)
+    QString set;                 // /ERASet: the highlight set (test pack, system) this markup belongs to
+    double measureScale = 0;     // measurements: real units per point (/Measure /X /C); 0 = not a measurement
+    QString measureUnit;         // measurements: unit label (/Measure /X /U)
+    double measureValue = 0;     // measurements: length or area in measureUnit (or its square)
+    QString stampImage;          // creating an image stamp: the image file
+};
+
+// A legend row: a highlight set and its colour.
+struct LegendRow {
+    QString name;
+    QColor color;
+    QString note;
 };
 
 QString annotKindName(AnnotKind k);

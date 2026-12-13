@@ -11,6 +11,8 @@
 #include <QUuid>
 #include <QRegularExpression>
 #include <cmath>
+#include <algorithm>
+#include <functional>
 #include <vector>
 
 namespace era {
@@ -174,6 +176,8 @@ void writeStampAppearance(fz_context *ctx, pdf_annot *a)
 {
     if (pdf_annot_type(ctx, a) != PDF_ANNOT_STAMP)
         return;
+    if (writeEraStampAppearance(ctx, a))
+        return;
     pdf_obj *o = pdf_annot_obj(ctx, a);
     if (!pdf_annot_is_standard_stamp(ctx, a) && pdf_dict_get(ctx, o, PDF_NAME(AP)))
         return; // image or custom stamp: keep its own appearance
@@ -266,10 +270,14 @@ void writeStampAppearance(fz_context *ctx, pdf_annot *a)
 // 190:50 proportions in unrotated space, which is wrong on rotated sheets) and get PDF ERA's appearance.
 void updateAnnot(fz_context *ctx, pdf_annot *a)
 {
-    const bool stamp = pdf_annot_type(ctx, a) == PDF_ANNOT_STAMP && pdf_annot_is_standard_stamp(ctx, a);
+    const bool stamp = pdf_annot_type(ctx, a) == PDF_ANNOT_STAMP
+                       && (pdf_annot_is_standard_stamp(ctx, a)
+                           || QByteArray(pdf_annot_icon_name(ctx, a)).startsWith("ERA_"));
     pdf_obj *o = pdf_annot_obj(ctx, a);
     const fz_rect keep = pdf_dict_get_rect(ctx, o, PDF_NAME(Rect));
+    remeasure(ctx, a);
     pdf_update_annot(ctx, a);
+    labelMeasurement(ctx, a);
     if (!stamp)
         return;
     if (!fz_is_empty_rect(keep))
@@ -540,7 +548,7 @@ int PdfDocument::importXfdf(const QString &path, QString *error)
         editPage(pit.key(), "Import comments", [&](fz_context *ctx, pdf_document *doc, pdf_page *pg) {
             QHash<QString, pdf_obj *> byNm;
             for (const Item &it : pit.value()) {
-                static const QHash<QString, enum pdf_annot_type> types = {
+                static const QHash<QString, int> types = {
                     { QStringLiteral("text"), PDF_ANNOT_TEXT }, { QStringLiteral("freetext"), PDF_ANNOT_FREE_TEXT },
                     { QStringLiteral("line"), PDF_ANNOT_LINE }, { QStringLiteral("square"), PDF_ANNOT_SQUARE },
                     { QStringLiteral("circle"), PDF_ANNOT_CIRCLE }, { QStringLiteral("polygon"), PDF_ANNOT_POLYGON },
@@ -550,7 +558,7 @@ int PdfDocument::importXfdf(const QString &path, QString *error)
                     { QStringLiteral("stamp"), PDF_ANNOT_STAMP }, { QStringLiteral("caret"), PDF_ANNOT_CARET } };
                 if (!types.contains(it.type))
                     continue;
-                pdf_annot *a = pdf_create_annot_raw(ctx, pg, types.value(it.type));
+                pdf_annot *a = pdf_create_annot_raw(ctx, pg, static_cast<decltype(PDF_ANNOT_TEXT)>(types.value(it.type)));
                 pdf_obj *o = pdf_annot_obj(ctx, a);
                 const auto at = [&](const char *k) { return it.attrs.value(QLatin1String(k)).toString(); };
                 pdf_dict_put_drop(ctx, o, PDF_NAME(Rect), numArray(ctx, doc, at("rect")));

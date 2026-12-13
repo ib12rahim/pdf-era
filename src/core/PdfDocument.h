@@ -152,6 +152,14 @@ public:
     // Crash recovery: writes a complete copy with the unsaved changes; the document is not touched.
     bool saveRecovery(const QString &copyPath, QString *error = nullptr);
 
+    // --- P&ID tools ---
+    bool setMeasureScale(int page, const QVector<int> &objs, double scale, const QString &unit); // recalibrate
+    int createLegend(int page, const QRectF &box, const QString &title, const QVector<LegendRow> &rows,
+                     QString *error = nullptr);
+    bool updateLegend(int page, int obj, const QString &title, const QVector<LegendRow> &rows);
+    QVector<LegendRow> setsOnPage(int page);   // highlight sets used by the comments on a page
+    bool assignSet(int page, const QVector<int> &objs, const QString &set, const QColor &color);
+
     // --- Pages (one undo step each) ---
     bool insertBlankPages(int at, int count, QSizeF sizePt, QString *error = nullptr);
     bool insertPagesFromFile(int at, const QString &file, QString *error = nullptr);
@@ -181,6 +189,8 @@ private:
     template <typename F> bool editPage(int page, const char *opName, F &&fn, QString *error = nullptr);
     void documentEdited(int page);
     template <typename F> bool editDocument(const char *opName, F &&fn, QString *error);
+    void setLegendRows(fz_context *ctx, pdf_document *doc, pdf_annot *a, const QString &title,
+                       const QVector<LegendRow> &rows);
     void reloadStructure();
     bool m_journal = false;
     bool m_modified = false;

@@ -97,6 +97,18 @@ public:
     void cancelCommentDrawing();
     QPointF pageToViewport(int page, QPointF p) const { return pageToViewportTransform(page).map(p); }
     void setAreaTool(AreaMode m);
+    // P&ID tools: the active highlight set, the line-highlighter preset, custom stamps, measurement scale.
+    enum StylePreset { PresetNone, PresetLineHighlight };
+    void setActiveSet(const QString &name, const QColor &color) { m_activeSet = name; m_activeSetColor = color; }
+    QString activeSet() const { return m_activeSet; }
+    QColor activeSetColor() const { return m_activeSetColor; }
+    void setStylePreset(StylePreset p) { m_stylePreset = p; }
+    void setStampText(const QString &text, const QColor &color) { m_stampText = text; m_stampColor = color; }
+    void setStampImage(const QString &file) { m_stampImage = file; }
+    QPair<double, QString> measureScale(int page) const;      // real units per point and the unit
+    void setMeasureScale(int page, double scale, const QString &unit); // page -1: every page without its own
+    void clearMeasureScales() { m_scales.clear(); }
+    QString measureText(int page, const QVector<QPointF> &pts, AnnotKind k) const;
     AreaMode areaMode() const { return m_areaMode; }
 
 signals:
@@ -149,6 +161,13 @@ private:
     QPointF snapPoint(QPointF from, QPointF to, Qt::KeyboardModifiers m) const;
     void onAnnotationsChanged(int page);
     AreaMode m_areaMode = AreaAddText;
+    QString m_activeSet;
+    QColor m_activeSetColor;
+    StylePreset m_stylePreset = PresetNone;
+    QString m_stampText;
+    QColor m_stampColor;
+    QString m_stampImage;
+    QHash<int, QPair<double, QString>> m_scales;
     AnnotKind m_commentKind = AnnotKind::None;
     bool m_keepTool = false;
     QString m_stampName = QStringLiteral("Approved");

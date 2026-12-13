@@ -3,6 +3,8 @@
 #include "Icons.h"
 #include "Theme.h"
 
+#include <cmath>
+#include <algorithm>
 #include <QCheckBox>
 #include <QColorDialog>
 #include <QComboBox>
@@ -65,6 +67,7 @@ bool hasStroke(AnnotKind k)
     switch (k) {
     case AnnotKind::Line: case AnnotKind::Arrow: case AnnotKind::Polyline: case AnnotKind::Polygon: case AnnotKind::Cloud:
     case AnnotKind::Rectangle: case AnnotKind::Oval: case AnnotKind::Pencil: case AnnotKind::TextBox: case AnnotKind::Callout:
+    case AnnotKind::Distance: case AnnotKind::Perimeter: case AnnotKind::Area:
         return true;
     default:
         return false;
@@ -75,7 +78,10 @@ bool hasFill(AnnotKind k)
     return k == AnnotKind::Rectangle || k == AnnotKind::Oval || k == AnnotKind::Polygon || k == AnnotKind::Cloud
            || k == AnnotKind::TextBox || k == AnnotKind::Callout || k == AnnotKind::Typewriter || k == AnnotKind::AreaHighlight;
 }
-bool hasEnds(AnnotKind k) { return k == AnnotKind::Line || k == AnnotKind::Arrow || k == AnnotKind::Polyline; }
+bool hasEnds(AnnotKind k)
+{
+    return k == AnnotKind::Line || k == AnnotKind::Arrow || k == AnnotKind::Polyline || k == AnnotKind::Distance;
+}
 bool hasCloud(AnnotKind k)
 {
     return k == AnnotKind::Polygon || k == AnnotKind::Cloud || k == AnnotKind::Rectangle || k == AnnotKind::Oval;
@@ -457,6 +463,14 @@ void PropertiesPane::rebuild()
         rowWidget(g, tr("Author"), author);
         row(g, tr("Created"), a.created.isValid() ? a.created.toString(QStringLiteral("dd/MM/yyyy HH:mm")) : tr("<Not set>"));
         row(g, tr("Modified"), a.modified.isValid() ? a.modified.toString(QStringLiteral("dd/MM/yyyy HH:mm")) : tr("<Not set>"));
+        if (!a.set.isEmpty())
+            row(g, tr("Set"), a.set);
+        if (a.measureScale > 0) {
+            QTreeWidgetItem *mg = group(tr("Measurement"));
+            row(mg, tr("Value"), a.contents);
+            row(mg, tr("Scale"), tr("1 pt = %1 %2  (1 in = %3 %2)").arg(a.measureScale, 0, 'g', 5).arg(a.measureUnit)
+                                     .arg(a.measureScale * 72, 0, 'g', 5));
+        }
         auto *locked = new QComboBox;
         locked->addItems({ tr("No"), tr("Yes") });
         locked->setCurrentIndex(a.locked ? 1 : 0);

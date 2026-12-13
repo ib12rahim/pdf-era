@@ -2,6 +2,8 @@
 #include "Icons.h"
 #include "Theme.h"
 
+#include <cmath>
+#include <algorithm>
 #include <QVBoxLayout>
 #include <QHBoxLayout>
 #include <QTreeWidget>

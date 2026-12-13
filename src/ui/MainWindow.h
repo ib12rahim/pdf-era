@@ -101,6 +101,20 @@ private:
     void dropRecovery(const QString &docPath);
     void autosave();
     void checkRecovery();
+    // P&ID tab (MainWindowPid.cpp)
+    void buildPidActions();
+    void buildPidTab();
+    QVector<LegendRow> knownSets() const;
+    void saveSets(const QVector<LegendRow> &sets);
+    void refreshSetCombo();
+    void applyActiveSet();
+    bool newSet();
+    void rebuildStampMenu();
+    void applyStampChoice(PageView *v);
+    QString scaleKey(const QString &docPath) const;
+    void loadScales(PageView *v);
+    void updateScaleLabel();
+    void onCalibrate();
     QAction *act(const QString &text, const QString &icon, const QKeySequence &ks = QKeySequence(),
                  const QString &tip = QString());
 
@@ -132,6 +146,17 @@ private:
     QAction *aInsertBlank = nullptr, *aInsertFile = nullptr, *aDeletePages = nullptr, *aExtractPages = nullptr,
             *aRotPagesL = nullptr, *aRotPagesR = nullptr, *aMovePages = nullptr;
     QHash<QAction *, int> m_areaActs;
+    QAction *aLineHighlight = nullptr, *aLimitFlag = nullptr, *aDistance = nullptr, *aPerimeter = nullptr,
+            *aAreaMeasure = nullptr, *aCalibrate = nullptr, *aNewSet = nullptr, *aAssignSet = nullptr,
+            *aInsertLegend = nullptr, *aUpdateLegend = nullptr;
+    QComboBox *m_setCombo = nullptr;
+    QLabel *m_scaleLabel = nullptr;
+    QString m_activeSetName;
+    QColor m_activeSetColor;
+    QString m_stampName = QStringLiteral("Approved");
+    QString m_stampTemplate;
+    QColor m_stampColor;
+    QString m_stampImage;
     QTimer *m_autosave = nullptr;
     QHash<PdfDocument *, int> m_autosavedRev;
     QLineEdit *m_topSearch = nullptr;

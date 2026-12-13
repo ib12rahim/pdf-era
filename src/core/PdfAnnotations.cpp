@@ -40,6 +40,9 @@ QString annotKindName(AnnotKind k)
     case AnnotKind::Stamp: return QStringLiteral("Stamp");
     case AnnotKind::FileAttachment: return QStringLiteral("File attachment");
     case AnnotKind::Other: return QStringLiteral("Other");
+    case AnnotKind::Distance: return QStringLiteral("Distance");
+    case AnnotKind::Perimeter: return QStringLiteral("Perimeter");
+    case AnnotKind::Area: return QStringLiteral("Area");
     default: return QString();
     }
 }
@@ -57,9 +60,12 @@ AnnotKind annotKindFromSubtype(const QString &st, const QString &it, double clou
         if (it == QLatin1String("FreeTextCallout")) return AnnotKind::Callout;
         return AnnotKind::TextBox;
     }
-    if (st == QLatin1String("Line")) return AnnotKind::Line;
-    if (st == QLatin1String("PolyLine")) return AnnotKind::Polyline;
-    if (st == QLatin1String("Polygon")) return cloud > 0 ? AnnotKind::Cloud : AnnotKind::Polygon;
+    if (st == QLatin1String("Line")) return it == QLatin1String("LineDimension") ? AnnotKind::Distance : AnnotKind::Line;
+    if (st == QLatin1String("PolyLine")) return it == QLatin1String("PolyLineDimension") ? AnnotKind::Perimeter : AnnotKind::Polyline;
+    if (st == QLatin1String("Polygon")) {
+        if (it == QLatin1String("PolygonDimension")) return AnnotKind::Area;
+        return cloud > 0 ? AnnotKind::Cloud : AnnotKind::Polygon;
+    }
     if (st == QLatin1String("Square")) return area ? AnnotKind::AreaHighlight : AnnotKind::Rectangle;
     if (st == QLatin1String("Circle")) return AnnotKind::Oval;
     if (st == QLatin1String("Ink")) return AnnotKind::Pencil;
@@ -211,6 +217,12 @@ void readInfo(fz_context *ctx, pdf_annot *a, int page, AnnotInfo &info)
     const bool area = (info.subtype == QLatin1String("Highlight") || info.subtype == QLatin1String("Square"))
                       && info.subject.contains(QLatin1String("Area"), Qt::CaseInsensitive);
     info.kind = annotKindFromSubtype(info.subtype, it, info.style.cloud, area);
+    info.set = QString::fromUtf8(pdf_to_text_string(ctx, pdf_dict_gets(ctx, o, "ERASet")));
+    if (pdf_obj *x = pdf_array_get(ctx, pdf_dict_gets(ctx, pdf_dict_gets(ctx, o, "Measure"), "X"), 0)) {
+        info.measureScale = pdf_dict_get_real(ctx, x, PDF_NAME(C));
+        info.measureUnit = QString::fromUtf8(pdf_to_text_string(ctx, pdf_dict_get(ctx, x, PDF_NAME(U))));
+        info.measureValue = pdf_to_real(ctx, pdf_dict_gets(ctx, o, "ERAValue"));
+    }
     if (info.kind == AnnotKind::Line && info.style.endEnd >= PDF_ANNOT_LE_OPEN_ARROW
         && info.style.endEnd <= PDF_ANNOT_LE_CLOSED_ARROW && info.style.startEnd == PDF_ANNOT_LE_NONE)
         info.kind = AnnotKind::Arrow;
@@ -397,9 +409,9 @@ int PdfDocument::createAnnot(const AnnotInfo &in, QString *error)
         case AnnotKind::StrikeOut: case AnnotKind::ReplaceText: t = PDF_ANNOT_STRIKE_OUT; break;
         case AnnotKind::InsertText: t = PDF_ANNOT_CARET; break;
         case AnnotKind::Typewriter: case AnnotKind::TextBox: case AnnotKind::Callout: t = PDF_ANNOT_FREE_TEXT; break;
-        case AnnotKind::Line: case AnnotKind::Arrow: t = PDF_ANNOT_LINE; break;
-        case AnnotKind::Polyline: t = PDF_ANNOT_POLY_LINE; break;
-        case AnnotKind::Polygon: case AnnotKind::Cloud: t = PDF_ANNOT_POLYGON; break;
+        case AnnotKind::Line: case AnnotKind::Arrow: case AnnotKind::Distance: t = PDF_ANNOT_LINE; break;
+        case AnnotKind::Polyline: case AnnotKind::Perimeter: t = PDF_ANNOT_POLY_LINE; break;
+        case AnnotKind::Polygon: case AnnotKind::Cloud: case AnnotKind::Area: t = PDF_ANNOT_POLYGON; break;
         case AnnotKind::Rectangle: t = PDF_ANNOT_SQUARE; break;
         case AnnotKind::Oval: t = PDF_ANNOT_CIRCLE; break;
         case AnnotKind::Pencil: t = PDF_ANNOT_INK; break;
@@ -425,8 +437,22 @@ int PdfDocument::createAnnot(const AnnotInfo &in, QString *error)
             case AnnotKind::Cloud:
                 pdf_dict_put_name(ctx, o, PDF_NAME(IT), "PolygonCloud");
                 break;
+            case AnnotKind::Distance:
+                pdf_dict_put_name(ctx, o, PDF_NAME(IT), "LineDimension");
+                pdf_set_annot_line_caption(ctx, a, 1);
+                pdf_dict_put_name(ctx, o, PDF_NAME(CP), "Top");
+                break;
+            case AnnotKind::Perimeter: pdf_dict_put_name(ctx, o, PDF_NAME(IT), "PolyLineDimension"); break;
+            case AnnotKind::Area: pdf_dict_put_name(ctx, o, PDF_NAME(IT), "PolygonDimension"); break;
             default: break;
             }
+            if (!in.set.isEmpty()) {
+                const QByteArray sv = in.set.toUtf8();
+                pdf_dict_puts_drop(ctx, o, "ERASet", pdf_new_text_string(ctx, sv.constData()));
+            }
+            if (in.kind == AnnotKind::Distance || in.kind == AnnotKind::Perimeter || in.kind == AnnotKind::Area)
+                writeMeasure(ctx, o, in.measureScale > 0 ? in.measureScale : 1.0 / 72 * 25.4,
+                             in.measureUnit.isEmpty() ? QStringLiteral("mm") : in.measureUnit);
             if (!in.icon.isEmpty() && pdf_annot_has_icon_name(ctx, a)) {
                 const QByteArray ic = in.icon.toLatin1();
                 pdf_set_annot_icon_name(ctx, a, ic.constData());
@@ -461,6 +487,8 @@ int PdfDocument::createAnnot(const AnnotInfo &in, QString *error)
                 const QByteArray ct = in.contents.toUtf8();
                 pdf_set_annot_contents(ctx, a, ct.constData());
             }
+            if (in.kind == AnnotKind::Stamp && !in.stampImage.isEmpty())
+                setStampImage(ctx, a, in.stampImage);
             if (in.rotation != 0)
                 pdf_dict_put_int(ctx, o, PDF_NAME(Rotate), qRound(in.rotation));
             pdf_set_annot_creation_date(ctx, a, time(nullptr));

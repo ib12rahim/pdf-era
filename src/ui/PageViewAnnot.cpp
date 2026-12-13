@@ -2,6 +2,8 @@
 #include "PageView.h"
 #include "Theme.h"
 
+#include <cmath>
+#include <algorithm>
 #include <QApplication>
 #include <QKeyEvent>
 #include <QMouseEvent>
@@ -15,8 +17,15 @@ namespace era {
 
 namespace {
 
-bool isPolyKind(AnnotKind k) { return k == AnnotKind::Polyline || k == AnnotKind::Polygon || k == AnnotKind::Cloud; }
-bool isLineKind(AnnotKind k) { return k == AnnotKind::Line || k == AnnotKind::Arrow; }
+bool isPolyKind(AnnotKind k)
+{
+    return k == AnnotKind::Polyline || k == AnnotKind::Polygon || k == AnnotKind::Cloud || k == AnnotKind::Perimeter
+           || k == AnnotKind::Area;
+}
+bool isOpenPath(AnnotKind k) { return k == AnnotKind::Polyline || k == AnnotKind::Perimeter; }
+bool isClosedPoly(AnnotKind k) { return k == AnnotKind::Polygon || k == AnnotKind::Cloud || k == AnnotKind::Area; }
+bool isLineKind(AnnotKind k) { return k == AnnotKind::Line || k == AnnotKind::Arrow || k == AnnotKind::Distance; }
+bool isMeasureKind(AnnotKind k) { return k == AnnotKind::Distance || k == AnnotKind::Perimeter || k == AnnotKind::Area; }
 bool isMarkupKind(AnnotKind k)
 {
     return k == AnnotKind::Highlight || k == AnnotKind::Underline || k == AnnotKind::Squiggly || k == AnnotKind::StrikeOut
@@ -71,6 +80,38 @@ QRectF boxOf(const QVector<QPointF> &pts)
 
 } // namespace
 
+// ---------------------------------------------------------------------------- P&ID tools
+
+QPair<double, QString> PageView::measureScale(int page) const
+{
+    if (m_scales.contains(page))
+        return m_scales.value(page);
+    if (m_scales.contains(-1))
+        return m_scales.value(-1);
+    return { 25.4 / 72.0, QStringLiteral("mm") }; // 1:1 paper millimetres
+}
+
+void PageView::setMeasureScale(int page, double scale, const QString &unit)
+{
+    m_scales.insert(page, { scale, unit });
+}
+
+QString PageView::measureText(int page, const QVector<QPointF> &pts, AnnotKind k) const
+{
+    const auto sc = measureScale(page);
+    double len = 0, twice = 0;
+    for (int i = 0; i + 1 < pts.size(); ++i)
+        len += QLineF(pts[i], pts[i + 1]).length();
+    if (k == AnnotKind::Area && pts.size() > 2) {
+        for (int i = 0; i < pts.size(); ++i) {
+            const QPointF p = pts[i], q = pts[(i + 1) % pts.size()];
+            twice += p.x() * q.y() - q.x() * p.y();
+        }
+        return tr("Area %1 %2\u00B2").arg(std::abs(twice) / 2 * sc.first * sc.first, 0, 'f', 2).arg(sc.second);
+    }
+    return tr("%1 %2 %3").arg(k == AnnotKind::Distance ? tr("Distance") : tr("Length")).arg(len * sc.first, 0, 'f', 2).arg(sc.second);
+}
+
 // ---------------------------------------------------------------------------- defaults
 
 AnnotStyle PageView::defaultStyle(AnnotKind k)
@@ -88,6 +129,8 @@ AnnotStyle PageView::defaultStyle(AnnotKind k)
     case AnnotKind::TextBox: case AnnotKind::Callout: s.color = QColor(255, 0, 0); s.width = 1; s.fontSize = 10; break;
     case AnnotKind::Arrow: s.endEnd = 4; break; // open arrow
     case AnnotKind::Cloud: s.cloud = 1; break;
+    case AnnotKind::Distance: s.color = QColor(0, 70, 220); s.width = 1; s.startEnd = s.endEnd = 4; break;
+    case AnnotKind::Perimeter: case AnnotKind::Area: s.color = QColor(0, 70, 220); s.width = 1; break;
     default: break;
     }
     QSettings st;
@@ -325,10 +368,11 @@ int PageView::hitAnnot(int page, QPointF pp)
         };
         bool hit = false;
         switch (a.kind) {
-        case AnnotKind::Line: case AnnotKind::Arrow: case AnnotKind::Polyline:
+        case AnnotKind::Line: case AnnotKind::Arrow: case AnnotKind::Polyline: case AnnotKind::Distance:
+        case AnnotKind::Perimeter:
             hit = nearPath(a.points, false);
             break;
-        case AnnotKind::Polygon: case AnnotKind::Cloud:
+        case AnnotKind::Polygon: case AnnotKind::Cloud: case AnnotKind::Area:
             hit = nearPath(a.points, true) || (a.style.fill.isValid() && QPolygonF(a.points).containsPoint(pp, Qt::OddEvenFill));
             if (!hit && a.style.cloud > 0) // the cloud's scallops stand off the path
                 hit = nearPath(a.points, true) || distToSegment(pp, a.points.value(0), a.points.value(0)) < 0;
@@ -454,7 +498,7 @@ bool PageView::annotMousePress(QMouseEvent *e)
         // Alt+click on a vertex removes it.
         AnnotInfo g = annotById(m_annPage, m_annSel.first());
         const int i = h - 100;
-        const int minPts = g.kind == AnnotKind::Polyline ? 2 : 3;
+        const int minPts = isOpenPath(g.kind) ? 2 : 3;
         if (isPolyKind(g.kind) && g.points.size() > minPts && i < g.points.size()) {
             g.points.remove(i);
             m_doc->setAnnotGeometry(g);
@@ -538,12 +582,16 @@ bool PageView::annotMouseMove(QMouseEvent *e)
                 m_drawPts << pp;
         } else if (isLineKind(m_commentKind)) {
             m_drawPts[1] = snapPoint(m_drawPts[0], pp, e->modifiers());
+            if (isMeasureKind(m_commentKind))
+                emit statusMessage(measureText(page, m_drawPts, m_commentKind));
         } else {
             m_drawPts[1] = pp;
         }
         break;
     case AdPoly:
         m_hoverPt = snapPoint(m_drawPts.last(), pp, e->modifiers());
+        if (isMeasureKind(m_commentKind))
+            emit statusMessage(measureText(page, m_drawPts + QVector<QPointF>{ m_hoverPt }, m_commentKind));
         break;
     case AdMarkup:
         m_selB = pp;
@@ -755,19 +803,41 @@ void PageView::finishDrawing(bool closeShape)
     const QRectF dragRect = QRectF(pts.first(), pts.last()).normalized();
     const bool clicked = dragRect.width() < minPt && dragRect.height() < minPt;
 
+    // Highlight set (test pack / system): the markup joins it and takes its colour.
+    if (!m_activeSet.isEmpty() && !isMeasureKind(kind) && kind != AnnotKind::Note
+        && (kind != AnnotKind::Stamp || m_stampName == QLatin1String(kEraLimitFlag))) {
+        a.set = m_activeSet;
+        if (m_activeSetColor.isValid()) {
+            a.style.color = m_activeSetColor;
+            if (a.style.fill.isValid())
+                a.style.fill = m_activeSetColor;
+        }
+    }
+    if (m_stylePreset == PresetLineHighlight && kind == AnnotKind::Polyline) {
+        a.style.width = 8;
+        a.style.opacity = 0.45;
+        a.style.startEnd = a.style.endEnd = 0;
+        a.style.dash = 0;
+    }
+    if (isMeasureKind(kind)) {
+        const auto sc = measureScale(page);
+        a.measureScale = sc.first;
+        a.measureUnit = sc.second;
+    }
+
     switch (kind) {
-    case AnnotKind::Line: case AnnotKind::Arrow:
+    case AnnotKind::Line: case AnnotKind::Arrow: case AnnotKind::Distance:
         if (clicked)
             break;
         a.points = { pts.first(), pts.last() };
         break;
-    case AnnotKind::Polyline: case AnnotKind::Polygon: case AnnotKind::Cloud: {
+    case AnnotKind::Polyline: case AnnotKind::Polygon: case AnnotKind::Cloud: case AnnotKind::Perimeter: case AnnotKind::Area: {
         // drop duplicate consecutive points
         QVector<QPointF> v;
         for (const QPointF &p : pts)
             if (v.isEmpty() || QLineF(v.last(), p).length() > minPt / 2)
                 v << p;
-        if (v.size() >= 2 && !(kind != AnnotKind::Polyline && v.size() < 3))
+        if (v.size() >= 2 && !(!isOpenPath(kind) && v.size() < 3))
             a.points = v;
         break;
     }
@@ -784,10 +854,31 @@ void PageView::finishDrawing(bool closeShape)
             a.rect = dragRect;
         }
         break;
-    case AnnotKind::Stamp:
-        a.rect = clicked ? QRectF(pts.first() - QPointF(60, 20), QSizeF(120, 40)) : dragRect;
+    case AnnotKind::Stamp: {
         a.icon = m_stampName;
+        QSizeF def(120, 40);
+        if (m_stampName == QLatin1String(kEraLimitFlag)) {
+            def = QSizeF(54, 46);
+            a.contents = a.set.isEmpty() ? m_stampText : a.set;
+            if (a.set.isEmpty())
+                a.style.color = m_stampColor.isValid() ? m_stampColor : QColor(220, 30, 30);
+        } else if (m_stampName == QLatin1String(kEraTextStamp)) {
+            a.contents = m_stampText;
+            a.style.color = m_stampColor.isValid() ? m_stampColor : QColor(200, 30, 30);
+            const int lines = qMax(1, int(m_stampText.count(QLatin1Char('\n'))) + 1);
+            def = QSizeF(190, 34 + 15 * (lines - 1));
+        } else if (m_stampName == QLatin1String(kEraImageStamp)) {
+            a.stampImage = m_stampImage;
+            const QImage probe(m_stampImage);
+            def = probe.isNull() || probe.width() == 0 ? QSizeF(150, 60) : QSizeF(150, 150.0 * probe.height() / probe.width());
+        }
+        if (clicked)
+            a.rect = m_stampName == QLatin1String(kEraLimitFlag) ? QRectF(pts.first() - QPointF(0, def.height()), def)
+                                                                  : QRectF(pts.first() - QPointF(def.width() / 2, def.height() / 2), def);
+        else
+            a.rect = dragRect;
         break;
+    }
     case AnnotKind::Typewriter:
         a.rect = QRectF(pts.first() - QPointF(0, a.style.fontSize), QSizeF(160, a.style.fontSize * 1.6));
         break;
@@ -964,10 +1055,10 @@ void PageView::paintAnnotOverlay(QPainter &p, int page, const QTransform &t)
         case AnnotKind::Oval:
             p.drawEllipse(QRectF(poly.first(), poly.last()).normalized());
             break;
-        case AnnotKind::Line: case AnnotKind::Arrow: case AnnotKind::Callout:
+        case AnnotKind::Line: case AnnotKind::Arrow: case AnnotKind::Callout: case AnnotKind::Distance:
             p.drawLine(poly.first(), poly.last());
             break;
-        case AnnotKind::Polygon: case AnnotKind::Cloud:
+        case AnnotKind::Polygon: case AnnotKind::Cloud: case AnnotKind::Area:
             p.drawPolygon(poly);
             break;
         default:
@@ -999,7 +1090,7 @@ void PageView::paintAnnotOverlay(QPainter &p, int page, const QTransform &t)
                 p.setBrush(Qt::NoBrush);
                 if (!a.points.isEmpty()) {
                     QPolygonF poly = tt.map(QPolygonF(a.points));
-                    if (isPolyKind(a.kind) && a.kind != AnnotKind::Polyline)
+                    if (isClosedPoly(a.kind))
                         p.drawPolygon(poly);
                     else
                         p.drawPolyline(poly);
@@ -1017,7 +1108,7 @@ void PageView::paintAnnotOverlay(QPainter &p, int page, const QTransform &t)
                 QPolygonF poly = tt.map(QPolygonF(a.points));
                 p.setPen(QPen(ref, 1));
                 p.setBrush(Qt::NoBrush);
-                if (a.kind == AnnotKind::Polygon || a.kind == AnnotKind::Cloud)
+                if (isClosedPoly(a.kind))
                     p.drawPolygon(poly);
                 else
                     p.drawPolyline(poly);
