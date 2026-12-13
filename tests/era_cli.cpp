@@ -13,6 +13,9 @@
 #include <QImage>
 #include <QTextStream>
 #include <cstdio>
+#include <cstdlib>
+#include <thread>
+#include <chrono>
 
 using namespace era;
 
@@ -184,6 +187,15 @@ int main(int argc, char **argv)
         printf("TOTAL %d\n", total);
         return 0;
     }
+
+    // Self-tests must fail, never hang the build.
+    if (cmd.endsWith(QLatin1String("-selftest")))
+        std::thread([] {
+            std::this_thread::sleep_for(std::chrono::minutes(5));
+            printf("FAIL watchdog: the self-test did not finish in 5 minutes\n");
+            fflush(stdout);
+            std::_Exit(3);
+        }).detach();
 
     // annot-selftest <in> <out>: create every comment kind on page 1, edit, undo/redo, group, save, reopen.
     if (cmd == QLatin1String("annot-selftest") && a.size() >= 4) {

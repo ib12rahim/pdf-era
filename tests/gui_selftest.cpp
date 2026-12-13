@@ -30,6 +30,7 @@
 #include "ui/Panes.h"
 #include "ui/CommentPanes.h"
 #include <cstdio>
+#include <cstdlib>
 
 using namespace era;
 
@@ -68,6 +69,14 @@ int main(int argc, char **argv)
     QFile::copy(QString::fromLocal8Bit(argv[1]), file);
     QFile(file).setPermissions(QFile::ReadOwner | QFile::WriteOwner);
 
+    // Watchdog: a dialog nobody answers must fail the test, not hang the build.
+    QTimer::singleShot(300000, [] {
+        printf("FAIL watchdog: the GUI self-test did not finish in 5 minutes\n");
+        if (QWidget *m = QApplication::activeModalWidget())
+            printf("open dialog: %s '%s'\n", m->metaObject()->className(), qPrintable(m->windowTitle()));
+        fflush(stdout);
+        std::_Exit(3);
+    });
     Theme::apply(Theme::Dark);
     MainWindow w;
     w.resize(1500, 950);
@@ -248,11 +257,21 @@ int main(int argc, char **argv)
         return nullptr;
     };
     // Answer the next modal dialog (message box or form) from inside its own event loop.
+    // Polls until the dialog is up (slow machines open it later than a fixed delay), then answers it once.
     auto whenModal = [](std::function<void(QWidget *)> fn) {
-        QTimer::singleShot(400, [fn] {
-            if (QWidget *m = QApplication::activeModalWidget())
+        auto *poll = new QTimer;
+        auto *tries = new int(0);
+        QObject::connect(poll, &QTimer::timeout, [poll, tries, fn] {
+            QWidget *m = QApplication::activeModalWidget();
+            if (!m && ++*tries < 200)
+                return;
+            poll->stop();
+            poll->deleteLater();
+            delete tries;
+            if (m)
                 fn(m);
         });
+        poll->start(100);
     };
     auto clickButton = [](QWidget *m, const QString &text) {
         for (QPushButton *b : m->findChildren<QPushButton *>())
