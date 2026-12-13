@@ -15,6 +15,15 @@
 #include <QTest>
 #include <QTabBar>
 #include <QAction>
+#include <QApplication>
+#include <QDialog>
+#include <QMessageBox>
+#include <QPushButton>
+#include <QListView>
+#include <QTimer>
+#include <functional>
+#include "ui/Panes.h"
+#include "ui/CommentPanes.h"
 #include <cstdio>
 
 using namespace era;
@@ -225,6 +234,157 @@ int main(int argc, char **argv)
     int n = again ? again->annotations(0).size() : -1;
     printf("comments after reopen: %d\n", n);
     check(n >= 4, "comments saved into the file");
+
+    // ---------------------------------------------------------------- Phase 3: page content and pages
+    auto action = [&](const char *text) -> QAction * {
+        for (QAction *a : w.findChildren<QAction *>())
+            if (a->text() == QLatin1String(text))
+                return a;
+        return nullptr;
+    };
+    // Answer the next modal dialog (message box or form) from inside its own event loop.
+    auto whenModal = [](std::function<void(QWidget *)> fn) {
+        QTimer::singleShot(400, [fn] {
+            if (QWidget *m = QApplication::activeModalWidget())
+                fn(m);
+        });
+    };
+    auto clickButton = [](QWidget *m, const QString &text) {
+        for (QPushButton *b : m->findChildren<QPushButton *>())
+            if (b->text().remove(QLatin1Char('&')) == text) {
+                b->click();
+                return;
+            }
+    };
+    auto textRect = [&](const QString &t) {
+        const PageText pt = v->document()->contentText(tctx(), 0);
+        const int i = pt.text.indexOf(t);
+        QRectF r;
+        for (int k = i; i >= 0 && k < i + t.size(); ++k)
+            r |= pt.quads[k].boundingRect();
+        return r;
+    };
+    auto dragBox = [&](QRectF pr) {
+        v->goToPoint(0, pr.center(), true);
+        QTest::qWait(150);
+        const QPoint a = at(pr.left(), pr.top()), b = at(pr.right(), pr.bottom());
+        QTest::mousePress(vp, Qt::LeftButton, Qt::NoModifier, a);
+        QTest::mouseMove(vp, (a + b) / 2);
+        QTest::mouseMove(vp, b);
+        QTest::mouseRelease(vp, Qt::LeftButton, Qt::NoModifier, b);
+        QTest::qWait(200);
+    };
+    if (rb)
+        rb->setCurrentTab(3);
+    QTest::qWait(200);
+    w.grab().save(out + QStringLiteral("/07_edit_tab.png"));
+    if (rb)
+        rb->setCurrentTab(4);
+    QTest::qWait(200);
+    w.grab().save(out + QStringLiteral("/08_organize_tab.png"));
+
+    // 10. Delete Content removes the printed tag inside the box; Ctrl+Z brings it back.
+    const QRectF tag = textRect(QStringLiteral("200-HV-0100"));
+    check(!tag.isEmpty(), "sample tag found in page text");
+    if (QAction *a = action("Delete Content"))
+        a->trigger();
+    check(v->tool() == PageView::AreaTool, "Delete Content tool active");
+    dragBox(tag.adjusted(-3, -3, 3, 3));
+    check(!v->document()->contentText(tctx(), 0).text.contains(QStringLiteral("200-HV-0100")), "Delete Content removes the tag");
+    QTest::keyClick(vp, Qt::Key_Z, Qt::ControlModifier);
+    QTest::qWait(150);
+    check(v->document()->contentText(tctx(), 0).text.contains(QStringLiteral("200-HV-0100")), "Ctrl+Z restores the tag");
+
+    // 11. Edit Text: drag around the tag, change it in the dialog.
+    const QRectF tag2 = textRect(QStringLiteral("PROCESS LINE, MAJOR"));
+    check(!tag2.isEmpty(), "line label found in page text");
+    if (QAction *a = action("Edit Text"))
+        a->trigger();
+    whenModal([](QWidget *m) {
+        if (auto *e = m->findChild<QPlainTextEdit *>()) {
+            check(e->toPlainText() == QLatin1String("PROCESS LINE, MAJOR"),
+                  qPrintable(QStringLiteral("Edit Text dialog shows the old text '%1'").arg(e->toPlainText())));
+            e->setPlainText(QStringLiteral("PROCESS LINE, MINOR"));
+        }
+        if (auto *d = qobject_cast<QDialog *>(m))
+            d->accept();
+    });
+    dragBox(tag2.adjusted(-3, -3, 3, 3));
+    QTest::qWait(200);
+    const QString after = v->document()->contentText(tctx(), 0).text;
+    check(after.contains(QStringLiteral("PROCESS LINE, MINOR")) && !after.contains(QStringLiteral("MAJOR")), "Edit Text replaces the label");
+    printf("page text after edit: %s\n", qPrintable(QString(after).replace(QLatin1Char('\n'), QLatin1String(" | "))));
+    v->goToPoint(0, tag2.center(), true);
+    QTest::qWait(400);
+    vp->grab().save(out + QStringLiteral("/09_edited_text.png"));
+
+    // 12. Crop to a box on this page; Undo.
+    const QSizeF before = v->document()->pageSize(0);
+    if (QAction *a = action("Crop Pages"))
+        a->trigger();
+    whenModal([&](QWidget *m) { clickButton(m, QStringLiteral("This Page")); });
+    dragBox(QRectF(300, 150, 500, 300));
+    QTest::qWait(200);
+    const QSizeF cropped = v->document()->pageSize(0);
+    check(qAbs(cropped.width() - 500) < 2 && qAbs(cropped.height() - 300) < 2,
+          qPrintable(QStringLiteral("crop to 500 x 300 (%1 x %2)").arg(cropped.width()).arg(cropped.height())));
+    QTest::qWait(300);
+    w.grab().save(out + QStringLiteral("/10_cropped.png"));
+    w.activateWindow();
+    QTest::qWait(50);
+    QTest::keyClick(vp, Qt::Key_Z, Qt::ControlModifier);
+    QTest::qWait(150);
+    check(qAbs(v->document()->pageSize(0).width() - before.width()) < 1, "undo crop");
+
+    // 13. Insert a blank page through the dialog; thumbnails follow; Undo.
+    const int pages0 = v->document()->pageCount();
+    if (QAction *a = action("Page Thumbnails"))
+        a->trigger();
+    QTest::qWait(200);
+    whenModal([](QWidget *m) {
+        if (auto *d = qobject_cast<QDialog *>(m))
+            d->accept();
+    });
+    if (QAction *a = action("Insert Blank"))
+        a->trigger();
+    QTest::qWait(300);
+    check(v->document()->pageCount() == pages0 + 1, "Insert Blank adds a page");
+    auto *thumbs = w.findChild<ThumbnailsPane *>();
+    auto *lv = thumbs ? thumbs->findChild<QListView *>() : nullptr;
+    check(lv && lv->model()->rowCount() == pages0 + 1, "thumbnails show the new page");
+    QTest::qWait(400);
+    w.grab().save(out + QStringLiteral("/11_inserted_page.png"));
+    w.activateWindow();
+    QTest::qWait(50);
+    QTest::keyClick(vp, Qt::Key_Z, Qt::ControlModifier);
+    QTest::qWait(200);
+    check(v->document()->pageCount() == pages0 && lv && lv->model()->rowCount() == pages0, "undo insert (view and thumbnails)");
+
+    // 14. Save everything that is left and reopen.
+    w.activateWindow();
+    QTest::qWait(50);
+    QTest::keyClick(&w, Qt::Key_S, Qt::ControlModifier);
+    QTest::qWait(150);
+    DocPtr last = PdfDocument::open(file, &err);
+    check(last && last->contentText(tctx(), 0).text.contains(QStringLiteral("PROCESS LINE, MINOR")), "edited text saved");
+
+    // 15. Printable comment summary.
+    if (auto *cp = w.findChild<CommentsPane *>()) {
+        cp->setView(v);
+        const QString sum = out + QStringLiteral("/summary.pdf");
+        check(cp->exportPdf(sum, &err), "comment summary written");
+        DocPtr sd = PdfDocument::open(sum, &err);
+        const QString st = sd ? sd->contentText(tctx(), 0).text : QString();
+        check(st.contains(QStringLiteral("Comment Summary")) && st.contains(QStringLiteral("HOLD POINT")),
+              "summary lists the comments");
+        if (sd) {
+            DisplayListPtr dl = sd->displayList(tctx(), 0);
+            const QRectF b = sd->pageBounds(0);
+            PdfDocument::renderArea(tctx(), dl.get(), b, 1.5, 0, QRect(0, 0, int(b.width() * 1.5), int(b.height() * 1.5)))
+                .save(out + QStringLiteral("/12_summary.png"));
+        }
+    }
+
     printf("FAILS %d\n", g_fails);
     w.close();
     return g_fails ? 1 : 0;

@@ -13,6 +13,8 @@
 #include <QString>
 #include <QStringList>
 #include <QPolygonF>
+#include <QColor>
+#include <QPointF>
 #include <memory>
 #include <list>
 #include <atomic>
@@ -141,16 +143,45 @@ public:
     // Saves to target (empty = this file). Incremental appends only the changes.
     bool save(const QString &target, bool incremental, QString *error);
 
+    // --- More comment tools ---
+    bool setAnnotRotation(int page, int obj, int degrees);   // text box / stamp rotation (0, 90, 180, 270)
+    bool exportXfdf(const QString &path, QString *error = nullptr);
+    int importXfdf(const QString &path, QString *error = nullptr); // number of comments added, -1 on failure
+    int flattenPages(const QVector<int> &pages, QString *error = nullptr); // comments burnt into page content
+
+    // Crash recovery: writes a complete copy with the unsaved changes; the document is not touched.
+    bool saveRecovery(const QString &copyPath, QString *error = nullptr);
+
+    // --- Pages (one undo step each) ---
+    bool insertBlankPages(int at, int count, QSizeF sizePt, QString *error = nullptr);
+    bool insertPagesFromFile(int at, const QString &file, QString *error = nullptr);
+    bool deletePages(QVector<int> pages, QString *error = nullptr);
+    bool rotatePages(const QVector<int> &pages, int delta, QString *error = nullptr);
+    bool movePages(const QVector<int> &pages, int before, QString *error = nullptr); // before = pageCount() -> end
+    bool cropPages(const QVector<int> &pages, const QRectF &pageRect, QString *error = nullptr);
+    bool extractPages(const QVector<int> &pages, const QString &target, QString *error = nullptr);
+
+    // --- Page content (page space, as displayed) ---
+    bool addImageToPage(int page, const QRectF &rect, const QString &imageFile, QString *error = nullptr);
+    bool addTextToPage(int page, const QPointF &baseline, const QString &text, double size, const QColor &color,
+                       bool bold, QString *error = nullptr);
+    bool whiteoutArea(int page, const QRectF &rect, QString *error = nullptr);
+    bool replaceText(int page, const QVector<QRectF> &lineRects, const QString &newText, double size,
+                     const QColor &color, QString *error = nullptr);
+
 signals:
     void renderingChanged();
     void annotationsChanged(int page); // -1: any page
     void saved();
+    void structureChanged(); // page count, sizes or rotation changed
 
 private:
     PdfDocument() = default;
     void loadStructure(fz_context *ctx);
     template <typename F> bool editPage(int page, const char *opName, F &&fn, QString *error = nullptr);
     void documentEdited(int page);
+    template <typename F> bool editDocument(const char *opName, F &&fn, QString *error);
+    void reloadStructure();
     bool m_journal = false;
     bool m_modified = false;
     QString m_author;

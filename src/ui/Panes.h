@@ -11,6 +11,9 @@
 #include <QCache>
 #include <QSet>
 #include <QPointer>
+#include <QTimer>
+
+class QMimeData;
 
 class QTreeWidget;
 class QTreeWidgetItem;
@@ -53,10 +56,24 @@ public:
     QImage image(int page) const;
     void request(int first, int last);
     DocPtr document() const { return m_doc; }
+    // Drag and drop of pages inside the list (reorder).
+    Qt::ItemFlags flags(const QModelIndex &index) const override;
+    Qt::DropActions supportedDropActions() const override { return Qt::MoveAction; }
+    QStringList mimeTypes() const override;
+    QMimeData *mimeData(const QModelIndexList &indexes) const override;
+    bool dropMimeData(const QMimeData *data, Qt::DropAction action, int row, int column, const QModelIndex &parent) override;
+signals:
+    void refreshed();                                   // images were dropped; visible ones should be requested
+    void pagesDropped(const QVector<int> &pages, int before);
 private slots:
     void onReady(quint64 token, int page, int width, const QImage &img);
 private:
+    void invalidate(int page);
     DocPtr m_doc;
+    QSet<int> m_dirty;
+    QSet<int> m_stale; // shown until a fresh image arrives
+    bool m_dirtyAll = false;
+    QTimer *m_refresh = nullptr;
     int m_width = 150;
     quint64 m_token = 0;
     QHash<int, QImage> m_images;
@@ -83,8 +100,11 @@ public:
     explicit ThumbnailsPane(QWidget *parent = nullptr);
     void setDocument(const DocPtr &doc);
     void setCurrent(int page, const QRectF &visibleArea);
+    QVector<int> selectedPages() const;     // sorted; the current page when nothing is selected
 signals:
     void pageRequested(int page);
+    void contextMenuRequested(const QPoint &globalPos);
+    void pagesDropped(const QVector<int> &pages, int before);
 private:
     void requestVisible();
     QListView *m_view;

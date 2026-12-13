@@ -19,7 +19,9 @@ class PageView : public QAbstractScrollArea {
     Q_OBJECT
 public:
     enum Layout { SinglePage, Continuous, Facing, ContinuousFacing };
-    enum Tool { HandTool, SelectTextTool, SnapshotTool, MarqueeZoomTool, LoupeTool, CommentTool };
+    enum Tool { HandTool, SelectTextTool, SnapshotTool, MarqueeZoomTool, LoupeTool, CommentTool, AreaTool };
+    // Area tool modes: page content editing and cropping (a click or a dragged box on a page).
+    enum AreaMode { AreaAddText, AreaAddImage, AreaWhiteout, AreaEditText, AreaCrop };
     enum FitMode { FitNone, FitPage, FitWidth };
     Q_ENUM(Layout)
     Q_ENUM(Tool)
@@ -94,6 +96,8 @@ public:
     void selectAllAnnotsOnPage();
     void cancelCommentDrawing();
     QPointF pageToViewport(int page, QPointF p) const { return pageToViewportTransform(page).map(p); }
+    void setAreaTool(AreaMode m);
+    AreaMode areaMode() const { return m_areaMode; }
 
 signals:
     void annotSelectionChanged();
@@ -104,6 +108,7 @@ signals:
     void viewChanged();
     void statusMessage(const QString &msg);
     void toolChanged(int tool);
+    void areaPicked(int mode, int page, const QRectF &pageRect); // empty rect: a click at its top-left
 
 protected:
     void paintEvent(QPaintEvent *) override;
@@ -123,6 +128,7 @@ protected:
 private slots:
     void onRendered(int viewId, quint64 key, int revision, const QImage &img);
     void onDocRenderingChanged();
+    void onDocStructureChanged();
 
 private:
     // comments (PageViewAnnot.cpp)
@@ -142,6 +148,7 @@ private:
     void commitTextEdit();
     QPointF snapPoint(QPointF from, QPointF to, Qt::KeyboardModifiers m) const;
     void onAnnotationsChanged(int page);
+    AreaMode m_areaMode = AreaAddText;
     AnnotKind m_commentKind = AnnotKind::None;
     bool m_keepTool = false;
     QString m_stampName = QStringLiteral("Approved");

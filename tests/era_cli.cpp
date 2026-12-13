@@ -309,6 +309,181 @@ int main(int argc, char **argv)
         return fails ? 1 : 0;
     }
 
+    // edit-selftest <in> <out>: comment rotation, rotated stamps, XFDF, flatten, page and content editing.
+    if (cmd == QLatin1String("edit-selftest") && a.size() >= 4) {
+        QFile::remove(a[3]);
+        QFile::copy(a[2], a[3]);
+        QFile(a[3]).setPermissions(QFile::ReadOwner | QFile::WriteOwner);
+        QString err;
+        DocPtr d = PdfDocument::open(a[3], &err);
+        if (!d) {
+            printf("ERROR %s\n", qPrintable(err));
+            return 2;
+        }
+        d->setAuthor(QStringLiteral("PDF ERA test"));
+        int fails = 0;
+        auto check = [&](bool ok, const QString &what) {
+            printf("%s %s\n", ok ? "PASS" : "FAIL", qPrintable(what));
+            if (!ok)
+                ++fails;
+        };
+        const QString tmp = QFileInfo(a[3]).absolutePath() + QLatin1Char('/');
+        const int n0 = d->pageCount();
+        auto find = [&](int page, int obj) {
+            for (const auto &x : d->annotations(page, true))
+                if (x.obj == obj)
+                    return x;
+            return AnnotInfo();
+        };
+        auto pixel = [&](int page, QPointF pt) {
+            DisplayListPtr dl = d->displayList(tctx(), page);
+            const QRectF b = d->pageBounds(page);
+            const QImage img = PdfDocument::renderArea(tctx(), dl.get(), b, 1.0, 0,
+                                                       QRect(int(pt.x() - b.left()) - 1, int(pt.y() - b.top()) - 1, 3, 3));
+            return img.isNull() ? QColor() : img.pixelColor(1, 1);
+        };
+        auto isRed = [](QColor c) { return c.red() > 200 && c.green() < 80 && c.blue() < 80; };
+
+        // 1. Text box rotation.
+        AnnotInfo tb;
+        tb.page = 0;
+        tb.kind = AnnotKind::TextBox;
+        tb.rect = QRectF(100, 100, 60, 200);
+        tb.contents = QStringLiteral("Rotated note");
+        tb.style.color = QColor(255, 0, 0);
+        tb.style.width = 1;
+        tb.style.fontSize = 12;
+        const int tbo = d->createAnnot(tb, &err);
+        check(d->setAnnotRotation(0, tbo, 90) && find(0, tbo).rotation == 90, QStringLiteral("text box rotation 90"));
+
+        // 2. Stamp on a page rotated 90: appearance turned with the page.
+        const QSizeF s0 = d->pageSize(0);
+        check(d->rotatePages({ 0 }, 90) && qAbs(d->pageSize(0).width() - s0.height()) < 0.5, QStringLiteral("rotate page 90"));
+        AnnotInfo stamp;
+        stamp.page = 0;
+        stamp.kind = AnnotKind::Stamp;
+        stamp.rect = QRectF(150, 150, 220, 70);
+        stamp.icon = QStringLiteral("Approved");
+        stamp.style.color = QColor(220, 0, 0);
+        stamp.style.opacity = 1;
+        const int so = d->createAnnot(stamp, &err);
+        const AnnotInfo sAfter = find(0, so);
+        check(so > 0 && sAfter.rotation == 90, QStringLiteral("stamp on rotated page carries /Rotate 90"));
+        // Upright: the stamp's display box keeps the drawn width > height.
+        check(sAfter.rect.width() > sAfter.rect.height(), QStringLiteral("stamp box stays landscape on screen (%1 x %2)")
+                                                              .arg(sAfter.rect.width()).arg(sAfter.rect.height()));
+        check(d->rotatePages({ 0 }, -90), QStringLiteral("rotate page back"));
+
+        // 3. XFDF export / import / no duplicates.
+        const int countBefore = d->annotations(0).size();
+        check(d->exportXfdf(tmp + QStringLiteral("era_test.xfdf"), &err), QStringLiteral("export XFDF %1").arg(err));
+        const QString copy2 = tmp + QStringLiteral("era_xfdf_target.pdf");
+        QFile::remove(copy2);
+        QFile::copy(a[2], copy2);
+        QFile(copy2).setPermissions(QFile::ReadOwner | QFile::WriteOwner);
+        DocPtr t = PdfDocument::open(copy2, &err);
+        const int tBefore = t->annotations(0).size();
+        const int added = t->importXfdf(tmp + QStringLiteral("era_test.xfdf"), &err);
+        check(added >= 2 && t->annotations(0).size() >= tBefore + 2, QStringLiteral("import XFDF added %1").arg(added));
+        bool rotOk = false;
+        for (const auto &x : t->annotations(0))
+            if (x.kind == AnnotKind::TextBox && x.contents == QLatin1String("Rotated note"))
+                rotOk = x.rotation == 90;
+        check(rotOk, QStringLiteral("XFDF keeps text box text and rotation"));
+        check(t->importXfdf(tmp + QStringLiteral("era_test.xfdf"), &err) == 0, QStringLiteral("second import adds nothing"));
+        check(t->save(QString(), true, &err), QStringLiteral("save imported %1").arg(err));
+        t.reset();
+
+        // 4. Pages: insert blank, undo/redo, delete, insert from file, move, extract.
+        check(d->insertBlankPages(1, 2, QSizeF(595, 842), &err) && d->pageCount() == n0 + 2, QStringLiteral("insert 2 blank pages"));
+        check(d->undo() && d->pageCount() == n0, QStringLiteral("undo insert"));
+        check(d->redo() && d->pageCount() == n0 + 2, QStringLiteral("redo insert"));
+        check(d->deletePages({ 1, 2 }, &err) && d->pageCount() == n0, QStringLiteral("delete 2 pages"));
+        check(!d->deletePages([&] { QVector<int> all; for (int i = 0; i < n0; ++i) all << i; return all; }(), &err),
+              QStringLiteral("refuses to delete every page"));
+        check(d->insertPagesFromFile(n0, a[2], &err) && d->pageCount() == 2 * n0, QStringLiteral("insert pages from file %1").arg(err));
+        d->insertBlankPages(d->pageCount(), 1, QSizeF(300, 200), &err);
+        const int last = d->pageCount() - 1;
+        check(d->movePages({ last }, 0, &err) && qAbs(d->pageSize(0).width() - 300) < 0.5, QStringLiteral("move last page to front"));
+        check(d->extractPages({ 0, 1 }, tmp + QStringLiteral("era_extract.pdf"), &err), QStringLiteral("extract %1").arg(err));
+        DocPtr ex = PdfDocument::open(tmp + QStringLiteral("era_extract.pdf"), &err);
+        check(ex && ex->pageCount() == 2, QStringLiteral("extracted file has 2 pages"));
+        ex.reset();
+        d->deletePages({ 0 }, &err);
+        while (d->pageCount() > n0)
+            d->deletePages({ d->pageCount() - 1 }, &err);
+        check(d->pageCount() == n0, QStringLiteral("back to original page count"));
+
+        // 5. Content: add text, edit it, white-out, image, crop.
+        const int pg = 0;
+        check(d->addTextToPage(pg, QPointF(60, 60), QStringLiteral("ERA TEXT TEST"), 14, QColor(0, 0, 0), false, &err),
+              QStringLiteral("add text %1").arg(err));
+        PageText pt = d->contentText(tctx(), pg);
+        const int at = pt.text.indexOf(QStringLiteral("ERA TEXT TEST"));
+        check(at >= 0, QStringLiteral("added text is page text"));
+        QRectF line;
+        if (at >= 0) {
+            for (int i = at; i < at + 13; ++i)
+                line |= pt.quads[i].boundingRect();
+            check(qAbs(line.left() - 60) < 2 && qAbs(line.bottom() - 60) < 6, QStringLiteral("text placed at baseline (%1,%2)")
+                                                                                   .arg(line.left()).arg(line.bottom()));
+        }
+        check(d->replaceText(pg, { line }, QStringLiteral("REPLACED"), 14, QColor(0, 0, 255), &err), QStringLiteral("edit text %1").arg(err));
+        pt = d->contentText(tctx(), pg);
+        check(!pt.text.contains(QStringLiteral("ERA TEXT TEST")) && pt.text.contains(QStringLiteral("REPLACED")),
+              QStringLiteral("old text removed, new text present"));
+        check(d->whiteoutArea(pg, line.adjusted(-2, -4, 80, 4), &err), QStringLiteral("delete content %1").arg(err));
+        check(!d->contentText(tctx(), pg).text.contains(QStringLiteral("REPLACED")), QStringLiteral("white-out removed the text"));
+        QImage red(40, 20, QImage::Format_RGB32);
+        red.fill(QColor(255, 0, 0));
+        red.save(tmp + QStringLiteral("era_red.png"));
+        check(d->addImageToPage(pg, QRectF(300, 60, 80, 40), tmp + QStringLiteral("era_red.png"), &err), QStringLiteral("add image %1").arg(err));
+        check(isRed(pixel(pg, QPointF(340, 80))), QStringLiteral("image drawn where placed"));
+
+        // 6. Flatten: a filled rectangle comment becomes page content.
+        AnnotInfo box;
+        box.page = pg;
+        box.kind = AnnotKind::Rectangle;
+        box.rect = QRectF(450, 60, 60, 40);
+        box.style.color = QColor(255, 0, 0);
+        box.style.fill = QColor(255, 0, 0);
+        box.style.opacity = 1;
+        box.style.width = 1;
+        d->createAnnot(box, &err);
+        const int visibleBefore = d->annotations(pg).size();
+        const int flat = d->flattenPages({ pg }, &err);
+        check(flat >= 1 && d->annotations(pg).size() == 0, QStringLiteral("flatten removed %1 of %2 comments").arg(flat).arg(visibleBefore));
+        check(isRed(pixel(pg, QPointF(480, 80))), QStringLiteral("flattened comment still drawn"));
+        check(d->undo() && d->annotations(pg).size() == visibleBefore, QStringLiteral("undo flatten"));
+        check(d->redo(), QStringLiteral("redo flatten"));
+
+        // 7. Crop.
+        const QRectF crop(20, 20, 400, 300);
+        check(d->cropPages({ pg }, crop, &err) && qAbs(d->pageSize(pg).width() - 400) < 1 && qAbs(d->pageSize(pg).height() - 300) < 1,
+              QStringLiteral("crop page to 400 x 300 (%1 x %2)").arg(d->pageSize(pg).width()).arg(d->pageSize(pg).height()));
+        check(isRed(pixel(pg, QPointF(340 - 20, 80 - 20))), QStringLiteral("content keeps its place after crop"));
+
+        // 8. Crash recovery copy: complete, and the document stays unsaved with its undo history.
+        const QString jr = tmp + QStringLiteral("era_recovery.pdf");
+        check(d->saveRecovery(jr, &err), QStringLiteral("write recovery copy %1").arg(err));
+        {
+            DocPtr rc = PdfDocument::open(jr, &err);
+            check(rc && rc->pageCount() == n0 && qAbs(rc->pageSize(pg).width() - 400) < 1 && rc->annotations(pg).isEmpty()
+                      && rc->contentText(tctx(), pg).text.isEmpty() == d->contentText(tctx(), pg).text.isEmpty(),
+                  QStringLiteral("recovery copy holds the edits"));
+        }
+        check(d->isModified() && d->canUndo(), QStringLiteral("document still unsaved with undo history"));
+        d->addTextToPage(pg, QPointF(60, 200), QStringLiteral("AFTER COPY"), 12, QColor(0, 0, 0), false, &err);
+        // 9. Save and reopen.
+        check(d->save(QString(), true, &err), QStringLiteral("incremental save %1").arg(err));
+        DocPtr r = PdfDocument::open(a[3], &err);
+        check(r && r->pageCount() == n0 && qAbs(r->pageSize(pg).width() - 400) < 1
+                  && r->contentText(tctx(), pg).text.contains(QStringLiteral("AFTER COPY")),
+              QStringLiteral("reopened document has the changes from before and after the recovery copy"));
+        printf("FAILS %d\n", fails);
+        return fails ? 1 : 0;
+    }
+
     if (cmd == QLatin1String("hastext")) {
         QString err;
         DocPtr d = PdfDocument::open(a[2], &err);

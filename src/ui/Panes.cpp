@@ -22,6 +22,9 @@
 #include <QUrl>
 #include <QDir>
 #include <QMetaObject>
+#include <QMimeData>
+#include <QDataStream>
+#include <QItemSelectionModel>
 
 namespace era {
 
@@ -112,16 +115,99 @@ ThumbnailModel::ThumbnailModel(QObject *parent)
     : QAbstractListModel(parent)
 {
     m_pool.setMaxThreadCount(2);
+    m_refresh = new QTimer(this);
+    m_refresh->setSingleShot(true);
+    m_refresh->setInterval(350);
+    connect(m_refresh, &QTimer::timeout, this, [this] {
+        // Keep the old image until the new one arrives (no flashing); only re-request.
+        ++m_token;
+        m_pending.clear();
+        if (m_dirtyAll) {
+            for (auto it = m_images.cbegin(); it != m_images.cend(); ++it)
+                m_stale.insert(it.key());
+        } else {
+            m_stale.unite(m_dirty);
+        }
+        m_dirty.clear();
+        m_dirtyAll = false;
+        emit refreshed();
+    });
 }
 
 void ThumbnailModel::setDocument(const DocPtr &doc)
 {
+    if (m_doc)
+        disconnect(m_doc.get(), nullptr, this, nullptr);
     beginResetModel();
     m_doc = doc;
     m_images.clear();
+    m_stale.clear();
     m_pending.clear();
     ++m_token;
     endResetModel();
+    if (m_doc) {
+        connect(m_doc.get(), &PdfDocument::annotationsChanged, this, &ThumbnailModel::invalidate);
+        connect(m_doc.get(), &PdfDocument::structureChanged, this, [this] {
+            beginResetModel();
+            m_images.clear();
+            m_stale.clear();
+            m_pending.clear();
+            ++m_token;
+            endResetModel();
+        });
+        connect(m_doc.get(), &PdfDocument::saved, this, [this] { invalidate(-1); });
+    }
+}
+
+void ThumbnailModel::invalidate(int page)
+{
+    if (page < 0)
+        m_dirtyAll = true;
+    else
+        m_dirty.insert(page);
+    m_refresh->start();
+}
+
+Qt::ItemFlags ThumbnailModel::flags(const QModelIndex &index) const
+{
+    Qt::ItemFlags f = QAbstractListModel::flags(index);
+    if (m_doc && m_doc->canEditComments())
+        f |= index.isValid() ? (Qt::ItemIsDragEnabled | Qt::ItemIsDropEnabled) : Qt::ItemIsDropEnabled;
+    return f;
+}
+
+QStringList ThumbnailModel::mimeTypes() const
+{
+    return { QStringLiteral("application/x-pdfera-pages") };
+}
+
+QMimeData *ThumbnailModel::mimeData(const QModelIndexList &indexes) const
+{
+    auto *md = new QMimeData;
+    QByteArray b;
+    QDataStream ds(&b, QIODevice::WriteOnly);
+    QVector<int> rows;
+    for (const QModelIndex &i : indexes)
+        rows << i.row();
+    std::sort(rows.begin(), rows.end());
+    ds << rows;
+    md->setData(QStringLiteral("application/x-pdfera-pages"), b);
+    return md;
+}
+
+bool ThumbnailModel::dropMimeData(const QMimeData *data, Qt::DropAction, int row, int, const QModelIndex &parent)
+{
+    if (!data->hasFormat(QStringLiteral("application/x-pdfera-pages")) || !m_doc)
+        return false;
+    QVector<int> rows;
+    QDataStream ds(data->data(QStringLiteral("application/x-pdfera-pages")));
+    ds >> rows;
+    int before = parent.isValid() ? parent.row() : (row >= 0 ? row : m_doc->pageCount());
+    if (rows.isEmpty() || (rows.size() == 1 && (rows.first() == before || rows.first() + 1 == before)))
+        return false;
+    // Emitted after the drag finishes: the document change resets this model.
+    QMetaObject::invokeMethod(this, [this, rows, before] { emit pagesDropped(rows, before); }, Qt::QueuedConnection);
+    return false; // the model itself does not remove anything
 }
 
 int ThumbnailModel::rowCount(const QModelIndex &parent) const
@@ -163,7 +249,7 @@ void ThumbnailModel::request(int first, int last)
         return;
     QVector<int> pages;
     for (int p = qMax(0, first); p <= qMin(last, m_doc->pageCount() - 1); ++p)
-        if (!m_images.contains(p) && !m_pending.contains(p)) {
+        if ((!m_images.contains(p) || m_stale.contains(p)) && !m_pending.contains(p)) {
             pages << p;
             m_pending.insert(p);
         }
@@ -174,11 +260,35 @@ void ThumbnailModel::request(int first, int last)
     const int width = m_width;
     const qreal dpr = 2.0; // render sharp enough for high-DPI screens
     QPointer<ThumbnailModel> self(this);
-    // Batches of up to 6 pages per job, each job opens its own document instance.
+    // Unsaved edits live only in the open document: render from it. Otherwise each job opens its own
+    // instance of the file so thumbnails never wait for the main view.
+    std::weak_ptr<PdfDocument> live;
+    if (m_doc->isModified())
+        live = m_doc;
     for (int i = 0; i < pages.size(); i += 6) {
         const QVector<int> batch = pages.mid(i, 6);
-        m_pool.start([self, path, token, width, dpr, batch]() {
+        m_pool.start([self, path, token, width, dpr, batch, live]() {
             fz_context *ctx = tctx();
+            if (DocPtr d = live.lock()) {
+                for (int page : batch) {
+                    if (!self)
+                        break;
+                    QImage img;
+                    try {
+                        DisplayListPtr dl = d->displayList(ctx, page);
+                        const QRectF b = d->pageBounds(page);
+                        const double z = width * dpr / qMax(1.0, b.width());
+                        if (dl)
+                            img = PdfDocument::renderArea(ctx, dl.get(), b, z, 0,
+                                                          QRect(0, 0, int(b.width() * z), int(b.height() * z)));
+                    } catch (...) {
+                    }
+                    if (self)
+                        QMetaObject::invokeMethod(self, "onReady", Qt::QueuedConnection, Q_ARG(quint64, token),
+                                                  Q_ARG(int, page), Q_ARG(int, width), Q_ARG(QImage, img));
+                }
+                return;
+            }
             fz_document *doc = nullptr;
             const QByteArray p = fzPath(path);
             fz_var(doc);
@@ -224,6 +334,7 @@ void ThumbnailModel::onReady(quint64 token, int page, int width, const QImage &i
     if (token != m_token || width != m_width)
         return;
     m_pending.remove(page);
+    m_stale.remove(page);
     if (!img.isNull()) {
         QImage i = img;
         i.setDevicePixelRatio(2.0);
@@ -324,6 +435,19 @@ ThumbnailsPane::ThumbnailsPane(QWidget *parent)
     m_view->setResizeMode(QListView::Adjust);
     m_view->setMovement(QListView::Static);
     m_view->setSpacing(2);
+    m_view->setSelectionMode(QAbstractItemView::ExtendedSelection);
+    m_view->setDragEnabled(true);
+    m_view->setAcceptDrops(true);
+    m_view->setDropIndicatorShown(true);
+    m_view->setDragDropMode(QAbstractItemView::DragDrop);
+    m_view->setDefaultDropAction(Qt::MoveAction);
+    m_view->setContextMenuPolicy(Qt::CustomContextMenu);
+    connect(m_view, &QWidget::customContextMenuRequested, this, [this](const QPoint &p) {
+        const QModelIndex i = m_view->indexAt(p);
+        if (i.isValid() && !m_view->selectionModel()->isSelected(i))
+            m_view->selectionModel()->select(i, QItemSelectionModel::ClearAndSelect);
+        emit contextMenuRequested(m_view->viewport()->mapToGlobal(p));
+    });
     v->addWidget(m_view, 1);
 
     auto *timer = new QTimer(this);
@@ -332,6 +456,8 @@ ThumbnailsPane::ThumbnailsPane(QWidget *parent)
     connect(timer, &QTimer::timeout, this, &ThumbnailsPane::requestVisible);
     connect(m_view->verticalScrollBar(), &QScrollBar::valueChanged, timer, qOverload<>(&QTimer::start));
     connect(m_model, &QAbstractItemModel::modelReset, timer, qOverload<>(&QTimer::start));
+    connect(m_model, &ThumbnailModel::refreshed, timer, qOverload<>(&QTimer::start));
+    connect(m_model, &ThumbnailModel::pagesDropped, this, &ThumbnailsPane::pagesDropped);
     connect(m_view, &QListView::clicked, this, [this](const QModelIndex &i) { emit pageRequested(i.row()); });
     connect(m_size, &QSlider::valueChanged, this, [this, timer](int v) {
         m_model->setThumbWidth(v);
@@ -344,6 +470,17 @@ void ThumbnailsPane::setDocument(const DocPtr &doc)
     m_model->setDocument(doc);
     m_current = -1;
     QTimer::singleShot(0, this, &ThumbnailsPane::requestVisible);
+}
+
+QVector<int> ThumbnailsPane::selectedPages() const
+{
+    QVector<int> out;
+    for (const QModelIndex &i : m_view->selectionModel()->selectedIndexes())
+        out << i.row();
+    std::sort(out.begin(), out.end());
+    if (out.isEmpty() && m_current >= 0)
+        out << m_current;
+    return out;
 }
 
 void ThumbnailsPane::requestVisible()

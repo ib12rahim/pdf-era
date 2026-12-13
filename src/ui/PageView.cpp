@@ -67,6 +67,7 @@ void PageView::setDocument(const DocPtr &doc)
     if (m_doc) {
         connect(m_doc.get(), &PdfDocument::renderingChanged, this, &PageView::onDocRenderingChanged);
         connect(m_doc.get(), &PdfDocument::annotationsChanged, this, &PageView::onAnnotationsChanged);
+        connect(m_doc.get(), &PdfDocument::structureChanged, this, &PageView::onDocStructureChanged);
     }
     bumpGeneration();
     computeFit();
@@ -420,6 +421,7 @@ void PageView::updateCursor()
     case SnapshotTool:
     case MarqueeZoomTool: viewport()->setCursor(Qt::CrossCursor); break;
     case LoupeTool: viewport()->setCursor(Qt::CrossCursor); break;
+    case AreaTool: viewport()->setCursor(m_areaMode == AreaAddText ? Qt::IBeamCursor : Qt::CrossCursor); break;
     case CommentTool:
         viewport()->setCursor(m_commentKind == AnnotKind::Highlight || m_commentKind == AnnotKind::Underline
                                       || m_commentKind == AnnotKind::Squiggly || m_commentKind == AnnotKind::StrikeOut
@@ -789,6 +791,51 @@ void PageView::onDocRenderingChanged()
     viewport()->update();
 }
 
+void PageView::onDocStructureChanged()
+{
+    // Pages were inserted, deleted, moved, rotated or cropped: page numbers no longer name the same pages,
+    // so nothing cached by page number may be shown again.
+    const QPointF pos = scrollPosition();
+    m_tiles.clear();
+    m_previews.clear();
+    m_pendingTiles.clear();
+    m_pendingTileSet.clear();
+    m_pendingPreviews.clear();
+    m_pendingPreviewSet.clear();
+    m_selQuads.clear();
+    m_selPage = -1;
+    m_highlights.clear();
+    m_activePolys.clear();
+    m_activePage = -1;
+    m_annotCache.clear();
+    m_annSel.clear();
+    m_annPage = -1;
+    m_ad = AdNone;
+    bumpGeneration();
+    computeFit();
+    relayout();
+    setScrollPosition(pos);
+    if (m_doc && m_currentPage >= m_doc->pageCount())
+        goToPage(m_doc->pageCount() - 1);
+    updateCurrentPage();
+    emit annotSelectionChanged();
+    viewport()->update();
+}
+
+void PageView::setAreaTool(AreaMode m)
+{
+    m_areaMode = m;
+    setTool(AreaTool);
+    static const char *const hints[] = {
+        QT_TR_NOOP("Add Text: click where the text starts"),
+        QT_TR_NOOP("Add Image: drag the box the image fills"),
+        QT_TR_NOOP("Delete Content: drag a box - everything printed inside it is removed"),
+        QT_TR_NOOP("Edit Text: drag a box around the printed text to change"),
+        QT_TR_NOOP("Crop: drag the area of the page to keep"),
+    };
+    emit statusMessage(tr(hints[int(m)]));
+}
+
 void PageView::resizeEvent(QResizeEvent *e)
 {
     QAbstractScrollArea::resizeEvent(e);
@@ -875,6 +922,7 @@ void PageView::mousePressEvent(QMouseEvent *e)
     }
     case SnapshotTool:
     case MarqueeZoomTool:
+    case AreaTool:
         m_rubber = QRectF(e->position(), QSizeF(0, 0));
         break;
     case LoupeTool:
@@ -914,6 +962,7 @@ void PageView::mouseMoveEvent(QMouseEvent *e)
     }
     case SnapshotTool:
     case MarqueeZoomTool:
+    case AreaTool:
         m_rubber.setBottomRight(e->position());
         viewport()->update();
         break;
@@ -945,6 +994,27 @@ void PageView::mouseReleaseEvent(QMouseEvent *e)
         if (rect.width() > 4 && rect.height() > 4)
             finishSnapshot(rect);
         break;
+    case AreaTool: {
+        int page;
+        QPointF pp;
+        const bool box = rect.width() > 4 && rect.height() > 4;
+        if (!box && m_areaMode != AreaAddText)
+            break;
+        if (!viewportToPage(box ? rect.center() : e->position(), &page, &pp, true))
+            break;
+        bool inv = false;
+        const QTransform t = pageToViewportTransform(page).inverted(&inv);
+        if (!inv)
+            break;
+        const QRectF pr = box ? t.mapRect(rect) : QRectF(pp, QSizeF(0, 0));
+        const AreaMode mode = m_areaMode;
+        if (!m_keepTool) {
+            setTool(HandTool);
+            emit commentToolDone();
+        }
+        emit areaPicked(int(mode), page, pr);
+        break;
+    }
     case MarqueeZoomTool: {
         int page;
         QPointF pp;

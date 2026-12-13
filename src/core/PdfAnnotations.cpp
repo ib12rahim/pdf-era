@@ -2,6 +2,7 @@
 // Everything is written as standard PDF annotations with their own appearance streams (MuPDF synthesis),
 // using the same keys Foxit writes: /C /IC /CA /BS /W /BE /LE /NM /T /Subj /IRT /RT /Group /IT.
 #include "PdfDocument.h"
+#include "PdfEditPage.inl"
 
 #include <QFile>
 #include <QFileInfo>
@@ -329,72 +330,9 @@ void applyStyle(fz_context *ctx, pdf_annot *a, const AnnotStyle &s, int fields)
     }
 }
 
-// MuPDF draws stamp appearances in unrotated page space; on a page shown upside down (/Rotate 180, common
-// on scanned or re-plotted sheets) the stamp would read upside down. Turn its appearance with the page.
-void fixStampRotation(fz_context *ctx, pdf_annot *a)
-{
-    if (pdf_annot_type(ctx, a) != PDF_ANNOT_STAMP)
-        return;
-    pdf_page *pg = pdf_annot_page(ctx, a);
-    const int rot = ((pdf_dict_get_inheritable_int(ctx, pg->obj, PDF_NAME(Rotate)) % 360) + 360) % 360;
-    if (rot != 180)
-        return;
-    pdf_obj *o = pdf_annot_obj(ctx, a);
-    pdf_obj *n = pdf_dict_getl(ctx, o, PDF_NAME(AP), PDF_NAME(N), nullptr);
-    if (!n || !pdf_is_stream(ctx, n))
-        return;
-    pdf_dict_put_matrix(ctx, n, PDF_NAME(Matrix), fz_make_matrix(-1, 0, 0, -1, 0, 0));
-    pdf_dict_put_int(ctx, o, PDF_NAME(Rotate), 180);
-}
-
 } // namespace
 
 // ------------------------------------------------------------------------------------------------
-
-template <typename F>
-bool PdfDocument::editPage(int page, const char *opName, F &&fn, QString *error)
-{
-    if (!m_isPdf || page < 0 || page >= pageCount())
-        return false;
-    fz_context *ctx = tctx();
-    bool ok = true;
-    {
-        QMutexLocker lock(&m_docMutex);
-        pdf_document *pdf = pdf_specifics(ctx, m_doc);
-        pdf_page *pg = nullptr;
-        fz_var(pg);
-        fz_try(ctx)
-        {
-            if (!m_journal) {
-                pdf_enable_journal(ctx, pdf);
-                m_journal = true;
-            }
-            pg = pdf_load_page(ctx, pdf, page);
-            pdf_begin_operation(ctx, pdf, opName);
-            fz_try(ctx)
-            {
-                fn(ctx, pdf, pg);
-                pdf_end_operation(ctx, pdf);
-            }
-            fz_catch(ctx)
-            {
-                pdf_abandon_operation(ctx, pdf);
-                fz_rethrow(ctx);
-            }
-        }
-        fz_always(ctx)
-            fz_drop_page(ctx, reinterpret_cast<fz_page *>(pg));
-        fz_catch(ctx)
-        {
-            ok = false;
-            if (error)
-                *error = lastError(ctx);
-        }
-    }
-    if (ok)
-        documentEdited(page);
-    return ok;
-}
 
 void PdfDocument::documentEdited(int page)
 {
@@ -527,8 +465,7 @@ int PdfDocument::createAnnot(const AnnotInfo &in, QString *error)
                 pdf_dict_put_int(ctx, o, PDF_NAME(Rotate), qRound(in.rotation));
             pdf_set_annot_creation_date(ctx, a, time(nullptr));
             pdf_set_annot_modification_date(ctx, a, time(nullptr));
-            pdf_update_annot(ctx, a);
-            fixStampRotation(ctx, a);
+            updateAnnot(ctx, a);
             newObj = pdf_to_num(ctx, o);
         }
         fz_always(ctx)
@@ -547,8 +484,7 @@ bool PdfDocument::setAnnotGeometry(const AnnotInfo &g)
             fz_throw(ctx, FZ_ERROR_ARGUMENT, "comment not found");
         applyGeometry(ctx, a, g);
         pdf_set_annot_modification_date(ctx, a, time(nullptr));
-        pdf_update_annot(ctx, a);
-            fixStampRotation(ctx, a);
+        updateAnnot(ctx, a);
     });
 }
 
@@ -561,8 +497,7 @@ bool PdfDocument::setAnnotStyle(int page, const QVector<int> &objs, const AnnotS
                 continue;
             applyStyle(ctx, a, s, fields);
             pdf_set_annot_modification_date(ctx, a, time(nullptr));
-            pdf_update_annot(ctx, a);
-            fixStampRotation(ctx, a);
+            updateAnnot(ctx, a);
         }
     });
 }
@@ -591,8 +526,7 @@ bool PdfDocument::setAnnotText(int page, int obj, const QString &contents, const
             pdf_dict_puts_drop(ctx, o, "StateModel", pdf_new_text_string(ctx, "Review"));
         }
         pdf_set_annot_modification_date(ctx, a, time(nullptr));
-        pdf_update_annot(ctx, a);
-            fixStampRotation(ctx, a);
+        updateAnnot(ctx, a);
     });
 }
 
@@ -621,8 +555,7 @@ bool PdfDocument::translateAnnots(int page, const QVector<int> &objs, QPointF d)
                 // MuPDF recomputes /Rect for these on update.
             }
             pdf_set_annot_modification_date(ctx, a, time(nullptr));
-            pdf_update_annot(ctx, a);
-            fixStampRotation(ctx, a);
+            updateAnnot(ctx, a);
         }
     });
 }
@@ -793,6 +726,7 @@ bool PdfDocument::undo()
         fz_catch(ctx)
             ok = false;
     }
+    reloadStructure();
     documentEdited(-1);
     return ok;
 }
@@ -810,6 +744,7 @@ bool PdfDocument::redo()
         fz_catch(ctx)
             ok = false;
     }
+    reloadStructure();
     documentEdited(-1);
     return ok;
 }

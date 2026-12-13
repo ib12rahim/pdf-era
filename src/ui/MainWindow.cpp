@@ -70,6 +70,7 @@ MainWindow::MainWindow(QWidget *parent)
     buildActions();
     buildCommentActions();
     buildCentral();
+    buildEditActions();
     buildRibbon();
     buildStatusBar();
     buildStartPage();
@@ -145,6 +146,7 @@ MainWindow::MainWindow(QWidget *parent)
     aPaneSearch->setChecked(m_search->isVisible());
     m_ribbon->setCurrentTab(0);
     updateActions();
+    QTimer::singleShot(1500, this, &MainWindow::checkRecovery);
 }
 
 MainWindow::~MainWindow()
@@ -529,6 +531,8 @@ void MainWindow::onSave()
         QMessageBox::information(this, tr("Save"), err);
     else
         statusBar()->showMessage(tr("Saved in %1 s").arg(tm.elapsed() / 1000.0, 0, 'f', 1), 4000);
+    if (ok)
+        dropRecovery(t->document()->path());
     updateTabTitle(t);
     // The search index must see the saved comments.
     TextIndex::invalidate(t->document()->path());
@@ -682,8 +686,39 @@ void MainWindow::buildRibbon()
     comment->addSmallColumn({ aGroup, aUngroup });
     comment->beginGroup(tr("Manage Comments"));
     comment->addLarge(aSummarize);
-    comment->addSmallColumn({ aPaneComments, aPaneFormat, aSave });
+    comment->addSmallColumn({ aImportComments, aExportComments, aSummaryPdf });
+    comment->addSmallColumn({ aFlatten, aPaneComments, aPaneFormat });
     comment->finish();
+
+    // Edit: page content, as PDF-XChange's Edit tab.
+    RibbonPage *edit = m_ribbon->addTab(tr("Edit"));
+    edit->beginGroup(tr("Tools"));
+    edit->addSmallColumn({ aHand, aSelect, aKeepTool });
+    edit->beginGroup(tr("Content"));
+    edit->addLarge(aEditText);
+    edit->addLarge(aAddText);
+    edit->addLarge(aAddImage);
+    edit->beginGroup(tr("Remove"));
+    edit->addLarge(aWhiteout);
+    edit->beginGroup(tr("Comments"));
+    edit->addSmallColumn({ aFlatten, aUndo, aRedo });
+    edit->finish();
+
+    // Organize: pages, as PDF-XChange's Organize tab.
+    RibbonPage *organize = m_ribbon->addTab(tr("Organize"));
+    organize->beginGroup(tr("Insert"));
+    organize->addLarge(aInsertBlank);
+    organize->addLarge(aInsertFile);
+    organize->beginGroup(tr("Pages"));
+    organize->addLarge(aDeletePages);
+    organize->addLarge(aExtractPages);
+    organize->addSmallColumn({ aRotPagesL, aRotPagesR, aMovePages });
+    organize->beginGroup(tr("Page Size"));
+    organize->addLarge(aCropTool);
+    organize->beginGroup(tr("View"));
+    organize->addLarge(aPanePages);
+    organize->addSmallColumn({ aUndo, aRedo, aSave });
+    organize->finish();
 
     // Convert.
     RibbonPage *convert = m_ribbon->addTab(tr("Convert"));
@@ -1171,6 +1206,7 @@ bool MainWindow::openFile(const QString &pathIn, int page, double zoom)
     connect(v, &PageView::statusMessage, this, [this](const QString &m) { statusBar()->showMessage(m, 6000); });
     v->setKeepTool(aKeepTool->isChecked());
     v->document()->setAuthor(QSettings().value(QStringLiteral("comments/author"), qEnvironmentVariable("USERNAME", qEnvironmentVariable("USER"))).toString());
+    connect(v, &PageView::areaPicked, this, [this, v](int mode, int page, const QRectF &r) { onAreaPicked(v, mode, page, r); });
     connect(v, &PageView::commentToolDone, this, [this, v] {
         if (v == currentView())
             aHand->setChecked(true);
@@ -1293,6 +1329,9 @@ void MainWindow::closeEvent(QCloseEvent *e)
                          .arg(t->view()->currentPage())
                          .arg(t->view()->fitMode() == PageView::FitNone ? t->view()->zoom() : 0.0);
     }
+    for (int i = 1; i < m_tabs->count(); ++i)
+        if (auto *t = qobject_cast<DocTab *>(m_tabs->widget(i)))
+            dropRecovery(t->document()->path());
     st.setValue(QStringLiteral("session/files"), items);
     st.setValue(QStringLiteral("session/current"), m_tabs->currentIndex());
     st.setValue(QStringLiteral("window/geometry"), saveGeometry());
@@ -1473,6 +1512,10 @@ void MainWindow::onTabChanged(int)
                 if (it.value() == v->commentKind())
                     it.key()->setChecked(true);
             break;
+        case PageView::AreaTool:
+            if (QAction *a = m_areaActs.key(int(v->areaMode())))
+                a->setChecked(true);
+            break;
         }
         switch (v->layoutMode()) {
         case PageView::SinglePage: aSingle->setChecked(true); break;
@@ -1499,6 +1542,8 @@ void MainWindow::onTabClose(int index)
         return;
     if (!confirmClose(index))
         return;
+    if (auto *t = qobject_cast<DocTab *>(m_tabs->widget(index)))
+        dropRecovery(t->document()->path());
     QWidget *w = m_tabs->widget(index);
     m_tabs->removeTab(index);
     w->deleteLater();
@@ -1524,6 +1569,11 @@ void MainWindow::updateActions()
     aGroup->setEnabled(sel && ct->view()->selectedAnnots().size() > 1);
     aUngroup->setEnabled(sel);
     aSummarize->setEnabled(editable);
+    for (QAction *a : { aImportComments, aExportComments, aSummaryPdf, aFlatten, aInsertBlank, aInsertFile, aDeletePages,
+                        aExtractPages, aRotPagesL, aRotPagesR, aMovePages })
+        a->setEnabled(editable);
+    for (auto it = m_areaActs.cbegin(); it != m_areaActs.cend(); ++it)
+        it.key()->setEnabled(editable);
     aPaneComments->setEnabled(has);
     m_pageEdit->setEnabled(has);
     m_zoomCombo->setEnabled(has);

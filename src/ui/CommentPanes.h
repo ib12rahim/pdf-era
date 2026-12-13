@@ -115,6 +115,8 @@ public:
     void selectFromView();
     // Writes a CSV summary (one row per comment) of the current document.
     bool exportCsv(const QString &path, QString *error);
+    // Writes a printable PDF summary: each page with numbered markers and a table of its comments.
+    bool exportPdf(const QString &path, QString *error);
 signals:
     void statusMessage(const QString &m);
 private:

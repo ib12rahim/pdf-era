@@ -27,6 +27,11 @@
 #include <QToolButton>
 #include <QTreeWidget>
 #include <QVBoxLayout>
+#include <QPdfWriter>
+#include <QPageSize>
+#include <QDateTime>
+#include <QTextLayout>
+#include <QTextOption>
 
 namespace era {
 
@@ -549,6 +554,19 @@ void PropertiesPane::rebuild()
         const double fsv = s.fontSize;
         connect(al, qOverload<int>(&QComboBox::activated), this, [this, fsv, col](int i) { AnnotStyle x; x.align = i; x.fontSize = fsv; x.color = col; edit(x, StyleFont); });
         rowWidget(tx, tr("Alignment"), al);
+        if (sel.size() == 1 && (k == AnnotKind::TextBox || k == AnnotKind::Typewriter)) {
+            auto *rot = new QComboBox;
+            rot->addItems({ QStringLiteral("0°"), QStringLiteral("90°"), QStringLiteral("180°"), QStringLiteral("270°") });
+            const int cur = ((qRound(sel.first().rotation) % 360) + 360) % 360;
+            rot->setCurrentIndex(cur / 90);
+            const int page = sel.first().page, obj = sel.first().obj;
+            connect(rot, qOverload<int>(&QComboBox::activated), this, [this, page, obj](int i) {
+                if (DocPtr d = m_view ? m_view->document() : DocPtr())
+                    d->setAnnotRotation(page, obj, i * 90);
+                QTimer::singleShot(0, this, &PropertiesPane::rebuild);
+            });
+            rowWidget(tx, tr("Rotation"), rot);
+        }
     }
     if (sel.size() == 1) {
         auto *def = new QPushButton(tr("Set as Default"));
@@ -849,6 +867,190 @@ bool CommentsPane::exportCsv(const QString &path, QString *error)
                << ',' << q(a.status) << ',' << q(a.style.color.isValid() ? a.style.color.name().toUpper() : QString()) << ','
                << q(reps.join(QStringLiteral(" | "))) << "\r\n";
         }
+    return true;
+}
+
+// PDF summary: for each page with comments, a picture of the page with numbered markers and a table of
+// the comments (number, type, author, date, status, text, replies). For handing a markup review to people
+// who only have a printer.
+bool CommentsPane::exportPdf(const QString &path, QString *error)
+{
+    if (!m_doc)
+        return false;
+    reload();
+    QPdfWriter w(path);
+    w.setPageSize(QPageSize(QPageSize::A4));
+    w.setResolution(72);
+    w.setPageMargins(QMarginsF(36, 36, 36, 36), QPageLayout::Point);
+    w.setTitle(tr("Comment summary - %1").arg(QFileInfo(m_doc->path()).fileName()));
+    w.setCreator(QStringLiteral("PDF ERA"));
+    QPainter p;
+    if (!p.begin(&w)) {
+        if (error)
+            *error = tr("Cannot write %1").arg(path);
+        return false;
+    }
+    const QRectF area(0, 0, w.width(), w.height());
+    const QColor ink(0x20, 0x26, 0x2e), muted(0x6a, 0x72, 0x7c), rule(0xc8, 0xcd, 0xd3), band(0xee, 0xf1, 0xf4);
+    QFont base(QStringLiteral("Segoe UI"));
+    base.setStyleHint(QFont::SansSerif);
+    auto font = [&](double pt, bool bold = false) {
+        QFont f = base;
+        f.setPointSizeF(pt);
+        f.setBold(bold);
+        return f;
+    };
+    double y = 0;
+    int sheet = 1;
+    auto footer = [&] {
+        p.setFont(font(7.5));
+        p.setPen(muted);
+        p.drawText(QRectF(0, area.bottom() - 12, area.width(), 12), Qt::AlignLeft | Qt::AlignVCenter,
+                   QFileInfo(m_doc->path()).fileName());
+        p.drawText(QRectF(0, area.bottom() - 12, area.width(), 12), Qt::AlignRight | Qt::AlignVCenter,
+                   tr("Sheet %1").arg(sheet));
+    };
+    auto newSheet = [&] {
+        footer();
+        w.newPage();
+        ++sheet;
+        y = 0;
+    };
+    auto ensure = [&](double h) {
+        if (y + h > area.bottom() - 18)
+            newSheet();
+    };
+    auto textHeight = [&](const QFont &f, const QString &t, double width) {
+        QFontMetricsF fm(f);
+        return fm.boundingRect(QRectF(0, 0, width, 1e6), Qt::TextWordWrap, t).height();
+    };
+
+    // Title block.
+    int total = 0;
+    for (const auto &l : std::as_const(m_all))
+        for (const AnnotInfo &a : l)
+            total += a.reply ? 0 : 1;
+    p.setPen(ink);
+    p.setFont(font(16, true));
+    p.drawText(QRectF(0, y, area.width(), 24), Qt::AlignLeft | Qt::AlignVCenter, tr("Comment Summary"));
+    y += 26;
+    p.setFont(font(9));
+    p.setPen(muted);
+    p.drawText(QRectF(0, y, area.width(), 14), Qt::AlignLeft | Qt::AlignVCenter,
+               tr("%1  |  %2 comment(s) on %3 page(s)  |  %4")
+                   .arg(QFileInfo(m_doc->path()).fileName())
+                   .arg(total)
+                   .arg(m_all.size())
+                   .arg(QDateTime::currentDateTime().toString(QStringLiteral("dd/MM/yyyy HH:mm"))));
+    y += 18;
+    p.setPen(QPen(ink, 1.2));
+    p.drawLine(QPointF(0, y), QPointF(area.width(), y));
+    y += 10;
+
+    // Column layout of the table.
+    const double cNo = 22, cType = 78, cAuthor = 80, cDate = 66, cStatus = 58;
+    const double cText = area.width() - cNo - cType - cAuthor - cDate - cStatus;
+    const double xs[] = { 0, cNo, cNo + cType, cNo + cType + cAuthor, cNo + cType + cAuthor + cDate,
+                          cNo + cType + cAuthor + cDate + cStatus };
+    auto header = [&] {
+        p.fillRect(QRectF(0, y, area.width(), 16), band);
+        p.setFont(font(8, true));
+        p.setPen(ink);
+        const QStringList h = { tr("No."), tr("Type"), tr("Author"), tr("Date"), tr("Status"), tr("Comment") };
+        for (int i = 0; i < 6; ++i)
+            p.drawText(QRectF(xs[i] + 3, y, 200, 16), Qt::AlignLeft | Qt::AlignVCenter, h[i]);
+        y += 17;
+    };
+
+    QList<int> pages = m_all.keys();
+    std::sort(pages.begin(), pages.end());
+    int number = 0;
+    for (int pg : pages) {
+        QVector<AnnotInfo> list;
+        for (const AnnotInfo &a : m_all[pg])
+            if (!a.reply)
+                list << a;
+        if (list.isEmpty())
+            continue;
+        // Page picture with numbered markers.
+        const QRectF b = m_doc->pageBounds(pg);
+        const double maxW = area.width(), maxH = 300;
+        const double scale = qMin(maxW / b.width(), maxH / b.height());
+        const QSizeF pic(b.width() * scale, b.height() * scale);
+        ensure(22 + pic.height() + 40);
+        p.setFont(font(11, true));
+        p.setPen(ink);
+        const QString label = m_doc->pageLabel(pg);
+        p.drawText(QRectF(0, y, area.width(), 18), Qt::AlignLeft | Qt::AlignVCenter,
+                   label.isEmpty() || label == QString::number(pg + 1) ? tr("Page %1").arg(pg + 1)
+                                                                       : tr("Page %1 (%2)").arg(pg + 1).arg(label));
+        y += 22;
+        const QRectF picRect((area.width() - pic.width()) / 2, y, pic.width(), pic.height());
+        try {
+            DisplayListPtr dl = m_doc->displayList(tctx(), pg);
+            const double z = scale * 3; // ~216 dpi
+            if (dl) {
+                const QImage img = PdfDocument::renderArea(tctx(), dl.get(), b, z, 0,
+                                                           QRect(0, 0, int(b.width() * z), int(b.height() * z)));
+                p.drawImage(picRect, img);
+            }
+        } catch (...) {
+        }
+        p.setPen(QPen(rule, 0.8));
+        p.setBrush(Qt::NoBrush);
+        p.drawRect(picRect);
+        int n = number;
+        p.setFont(font(7, true));
+        for (const AnnotInfo &a : list) {
+            ++n;
+            const QPointF c = picRect.topLeft() + (a.rect.topLeft() - b.topLeft()) * scale - QPointF(6, 6);
+            const QRectF dot(c.x() - 7, c.y() - 7, 14, 14);
+            p.setPen(QPen(Qt::white, 1));
+            p.setBrush(QColor(0xd0, 0x30, 0x30));
+            p.drawEllipse(dot);
+            p.setPen(Qt::white);
+            p.drawText(dot, Qt::AlignCenter, QString::number(n));
+        }
+        p.setBrush(Qt::NoBrush);
+        y += pic.height() + 10;
+        header();
+        for (const AnnotInfo &a : list) {
+            ++number;
+            QString text = a.contents.trimmed();
+            for (const AnnotInfo &r : m_all[pg])
+                if (r.reply && r.inReplyTo == a.obj)
+                    text += QStringLiteral("\n  ↳ %1: %2").arg(r.author, r.contents.trimmed());
+            const QFont f = font(8);
+            const double h = qMax(16.0, textHeight(f, text, cText - 6) + 6);
+            if (y + h > area.bottom() - 18) {
+                newSheet();
+                header();
+            }
+            p.setFont(f);
+            p.setPen(ink);
+            const QStringList cells = { QString::number(number), annotKindName(a.kind), a.author,
+                                        a.modified.toString(QStringLiteral("dd/MM/yy HH:mm")),
+                                        a.status.isEmpty() || a.status == QLatin1String("None") ? QString() : a.status };
+            for (int i = 0; i < 5; ++i)
+                p.drawText(QRectF(xs[i] + 3, y + 3, (i < 4 ? xs[i + 1] - xs[i] : cStatus) - 6, h - 6),
+                           Qt::AlignLeft | Qt::AlignTop | Qt::TextWordWrap, cells[i]);
+            if (a.style.color.isValid()) {
+                p.fillRect(QRectF(xs[1] - 6, y + 4, 3, h - 8), a.style.color);
+            }
+            p.drawText(QRectF(xs[5] + 3, y + 3, cText - 6, h - 6), Qt::AlignLeft | Qt::AlignTop | Qt::TextWordWrap, text);
+            y += h;
+            p.setPen(QPen(rule, 0.5));
+            p.drawLine(QPointF(0, y), QPointF(area.width(), y));
+        }
+        y += 14;
+    }
+    if (pages.isEmpty()) {
+        p.setFont(font(10));
+        p.setPen(muted);
+        p.drawText(QRectF(0, y, area.width(), 20), Qt::AlignLeft, tr("This document has no comments."));
+    }
+    footer();
+    p.end();
     return true;
 }
 

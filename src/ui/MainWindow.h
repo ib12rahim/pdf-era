@@ -92,6 +92,15 @@ private:
     void updateTabTitle(DocTab *t);
     void showFormatPane(bool on);
     void buildCommentActions();
+    void buildEditActions();
+    QVector<int> askPages(const QString &title, bool *ok);
+    void onInsertBlank();
+    void onAreaPicked(PageView *v, int mode, int page, const QRectF &pageRect);
+    QString recoveryDir() const;
+    QString recoveryPathFor(const QString &docPath) const;
+    void dropRecovery(const QString &docPath);
+    void autosave();
+    void checkRecovery();
     QAction *act(const QString &text, const QString &icon, const QKeySequence &ks = QKeySequence(),
                  const QString &tip = QString());
 
@@ -118,6 +127,13 @@ private:
     QAction *aSave = nullptr, *aUndo = nullptr, *aRedo = nullptr, *aKeepTool = nullptr, *aPaneComments = nullptr,
             *aPaneFormat = nullptr, *aSummarize = nullptr, *aDeleteComment = nullptr, *aGroup = nullptr,
             *aUngroup = nullptr, *aStamp = nullptr, *aCopyComments = nullptr, *aPasteComments = nullptr;
+    QAction *aImportComments = nullptr, *aExportComments = nullptr, *aSummaryPdf = nullptr, *aFlatten = nullptr;
+    QAction *aAddText = nullptr, *aAddImage = nullptr, *aEditText = nullptr, *aWhiteout = nullptr, *aCropTool = nullptr;
+    QAction *aInsertBlank = nullptr, *aInsertFile = nullptr, *aDeletePages = nullptr, *aExtractPages = nullptr,
+            *aRotPagesL = nullptr, *aRotPagesR = nullptr, *aMovePages = nullptr;
+    QHash<QAction *, int> m_areaActs;
+    QTimer *m_autosave = nullptr;
+    QHash<PdfDocument *, int> m_autosavedRev;
     QLineEdit *m_topSearch = nullptr;
     QLabel *m_titleLabel = nullptr;
 

@@ -209,6 +209,9 @@ jobs:
           $o = & $cli annot-selftest tests/data/sample.pdf dist/annot_test.pdf 2>&1 | Out-String; Write-Host $o
           $bad = ($o -split "`n" | Where-Object { $_ -match '^FAIL' }) -join '; '
           Check ($LASTEXITCODE -eq 0 -and $o -match 'FAILS 0') "comment self-test $bad"
+          $o = & $cli edit-selftest tests/data/sample.pdf dist/edit_test.pdf 2>&1 | Out-String; Write-Host $o
+          $bad = ($o -split "`n" | Where-Object { $_ -match '^FAIL' }) -join '; '
+          Check ($LASTEXITCODE -eq 0 -and $o -match 'FAILS 0') "page and content editing self-test $bad"
           $env:QT_QPA_PLATFORM = 'offscreen'
           New-Item -ItemType Directory -Force dist/gui | Out-Null
           $o = & build/Release/era-guitest.exe tests/data/sample.pdf dist/gui 2>&1 | Out-String; Write-Host $o

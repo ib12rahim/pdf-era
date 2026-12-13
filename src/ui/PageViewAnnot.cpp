@@ -436,6 +436,8 @@ bool PageView::annotMousePress(QMouseEvent *e)
     }
     if (e->button() != Qt::LeftButton)
         return false;
+    if (m_tool == AreaTool)
+        return false;
 
     // Polyline in progress: each click adds a vertex.
     if (m_ad == AdPoly) {
