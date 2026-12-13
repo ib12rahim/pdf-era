@@ -518,6 +518,8 @@ void MainWindow::onSave()
     QApplication::restoreOverrideCursor();
     if (!ok)
         QMessageBox::warning(this, tr("Save"), tr("Could not save %1\n%2").arg(QDir::toNativeSeparators(t->document()->path()), err));
+    else if (!err.isEmpty())
+        QMessageBox::information(this, tr("Save"), err);
     else
         statusBar()->showMessage(tr("Saved in %1 s").arg(tm.elapsed() / 1000.0, 0, 'f', 1), 4000);
     updateTabTitle(t);

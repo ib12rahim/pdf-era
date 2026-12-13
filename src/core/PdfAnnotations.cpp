@@ -870,22 +870,53 @@ bool PdfDocument::save(const QString &target, bool incremental, QString *error)
         return false;
     }
     const bool overOpen = QFileInfo(dest) == QFileInfo(m_path);
-    if (overOpen) {
-        // Release our handle on the file, swap the files, reopen.
-        fz_drop_document(ctx, m_doc);
-        m_doc = nullptr;
-        m_journal = false;
+    bool moved = false;
+    if (overOpen && opts.do_incremental) {
+        // Incremental save over the open file: the temporary file is the original bytes plus the update, so
+        // append just the update. Works while the file is open here and in other programs.
+        const qint64 origSize = QFileInfo(dest).size();
+        QFile src(tmp), dst(dest);
+        if (src.size() > origSize && src.open(QIODevice::ReadOnly) && dst.open(QIODevice::Append)) {
+            src.seek(origSize);
+            const QByteArray tail = src.readAll();
+            moved = dst.write(tail) == tail.size() && dst.flush();
+            dst.close();
+        }
+        src.close();
+        if (moved)
+            QFile::remove(tmp);
     }
+    if (!moved) {
+        if (overOpen) {
+            // A full rewrite replaces the file: release our handle on it first.
+            fz_drop_document(ctx, m_doc);
+            m_doc = nullptr;
+            m_journal = false;
+        }
 #ifdef Q_OS_WIN
-    const bool moved = MoveFileExW(reinterpret_cast<LPCWSTR>(tmp.utf16()), reinterpret_cast<LPCWSTR>(dest.utf16()),
-                                   MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
+        moved = MoveFileExW(reinterpret_cast<LPCWSTR>(tmp.utf16()), reinterpret_cast<LPCWSTR>(dest.utf16()),
+                            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
 #else
-    const bool moved = std::rename(QFile::encodeName(tmp).constData(), QFile::encodeName(dest).constData()) == 0;
+        moved = std::rename(QFile::encodeName(tmp).constData(), QFile::encodeName(dest).constData()) == 0;
 #endif
-    if (!moved && error)
-        *error = QStringLiteral("could not replace %1").arg(dest);
+    }
+    QString reopenPath = dest;
+    if (!moved) {
+        // Never lose the work: keep what was written next to the original and continue from there.
+        const QFileInfo fi(dest);
+        const QString keep = fi.absolutePath() + QLatin1Char('/') + fi.completeBaseName() + QStringLiteral(" (saved by PDF ERA).pdf");
+        QFile::remove(keep);
+        if (QFile::rename(tmp, keep)) {
+            reopenPath = keep;
+            moved = true;
+            if (error)
+                *error = QStringLiteral("%1 is locked by another program; saved as %2").arg(dest, keep);
+        } else if (error) {
+            *error = QStringLiteral("could not write %1 - is it open in another program?").arg(dest);
+        }
+    }
     if (overOpen || moved) {
-        const QString reopen = moved ? dest : m_path;
+        const QString reopen = moved ? reopenPath : m_path;
         if (m_doc) {
             fz_drop_document(ctx, m_doc);
             m_doc = nullptr;

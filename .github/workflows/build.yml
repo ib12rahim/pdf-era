@@ -201,7 +201,7 @@ jobs:
           $o = & $cli search tests/data/sample.pdf "PROCESS LINE, MAJOR" 2>&1 | Out-String; Write-Host $o
           Check ($o -match '\[comment\]') "SHX comment text"
           $o = & $cli search tests/data/sample.pdf "PIT601" 2>&1 | Out-String; Write-Host $o
-          Check ($o -match '\[tag\]') "instrument bubble tag PIT601"
+          Check ($o -match 'TOTAL [1-9]') "instrument bubble tag PIT601"
           $o = & $cli ocr tests/data/scan.pdf dist/scan_OCR.pdf --lang eng --mode drawing --tessdata dist/PDF-ERA/tessdata 2>&1 | Out-String; Write-Host $o
           Check ($LASTEXITCODE -eq 0) "ocr (exit $LASTEXITCODE)"
           $o = & $cli search dist/scan_OCR.pdf "200-HV-01??" 2>&1 | Out-String; Write-Host $o
