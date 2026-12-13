@@ -10,6 +10,9 @@
 #include <QMutexLocker>
 #include <QSaveFile>
 #include <QStandardPaths>
+#include <QSet>
+#include <cmath>
+#include <algorithm>
 #include <list>
 #include <string>
 #include <vector>
@@ -22,7 +25,7 @@ std::list<IndexedFilePtr> g_mem; // LRU, front = newest
 constexpr int kMemFiles = 24;
 QString g_cacheDir;
 constexpr quint32 kMagic = 0x45524149; // "ERAI"
-constexpr quint32 kVersion = 2;
+constexpr quint32 kVersion = 3;
 
 QString cacheFileFor(const QString &path)
 {
@@ -63,6 +66,13 @@ bool loadDisk(const QString &path, qint64 size, qint64 mtime, IndexedFile *out)
         pg.annots.resize(na);
         for (auto &a : pg.annots)
             p >> a.text >> a.subtype >> a.author >> a.rect;
+        qint32 nt;
+        p >> nt;
+        if (nt < 0 || nt > 10000000)
+            return false;
+        pg.tags.resize(nt);
+        for (auto &a : pg.tags)
+            p >> a.text >> a.subtype >> a.author >> a.rect;
     }
     qint32 nb;
     p >> nb;
@@ -92,6 +102,9 @@ void saveDisk(const IndexedFile &f)
             p << pg.text << qint32(pg.annots.size());
             for (const auto &a : pg.annots)
                 p << a.text << a.subtype << a.author << a.rect;
+            p << qint32(pg.tags.size());
+            for (const auto &a : pg.tags)
+                p << a.text << a.subtype << a.author << a.rect;
         }
         p << qint32(f.bookmarks.size());
         for (const auto &b : f.bookmarks)
@@ -107,17 +120,18 @@ void saveDisk(const IndexedFile &f)
     out.commit();
 }
 
-void flattenStext(fz_stext_block *block, QString &text, QVector<QPolygonF> *quads)
+void flattenStext(fz_stext_block *block, QString &text, QVector<QPolygonF> *quads, QVector<TextItem> *lines)
 {
     for (; block; block = block->next) {
         if (block->type == FZ_STEXT_BLOCK_STRUCT) {
             if (block->u.s.down)
-                flattenStext(block->u.s.down->first_block, text, quads);
+                flattenStext(block->u.s.down->first_block, text, quads, lines);
             continue;
         }
         if (block->type != FZ_STEXT_BLOCK_TEXT)
             continue;
         for (fz_stext_line *line = block->u.t.first_line; line; line = line->next) {
+            const int lineStart = text.size();
             for (fz_stext_char *ch = line->first_char; ch; ch = ch->next) {
                 const char32_t cp = char32_t(ch->c);
                 QPolygonF q;
@@ -137,6 +151,11 @@ void flattenStext(fz_stext_block *block, QString &text, QVector<QPolygonF> *quad
                         quads->append(q);
                 }
             }
+            if (lines) {
+                const QString t = text.mid(lineStart).trimmed();
+                if (!t.isEmpty() && t.size() <= 12)
+                    lines->append({ t, QRectF(QPointF(line->bbox.x0, line->bbox.y0), QPointF(line->bbox.x1, line->bbox.y1)) });
+            }
             text.append(QLatin1Char('\n'));
             if (quads)
                 quads->append(QPolygonF());
@@ -155,6 +174,65 @@ void collectBookmarks(fz_context *ctx, fz_document *doc, fz_outline *o, std::vec
 
 } // namespace
 
+QVector<IndexedAnnot> assembleStackedTags(const QVector<TextItem> &items, const QString &source)
+{
+    static const QRegularExpression letters(QStringLiteral("^[A-Z]{1,5}$"));
+    static const QRegularExpression loop(QStringLiteral("^\\d{1,6}[A-Z]{0,2}$"));
+    static const QRegularExpression area(QStringLiteral("^\\d{1,5}[A-Z]?$"));
+    QVector<IndexedAnnot> out;
+    auto centred = [](const QRectF &a, const QRectF &b) {
+        return std::abs(a.center().x() - b.center().x()) < 0.6 * std::max(a.width(), b.width());
+    };
+    auto stacked = [&](const QRectF &top, const QRectF &bottom) {
+        const double h = std::max(top.height(), bottom.height());
+        const double gap = bottom.top() - top.bottom();
+        return gap > -0.45 * h && gap < 1.2 * h && centred(top, bottom)
+               && std::max(top.height(), bottom.height()) < 2.0 * std::min(top.height(), bottom.height()) + 0.5;
+    };
+    QSet<int> used;
+    for (int i = 0; i < items.size(); ++i) {
+        const TextItem &f = items[i];
+        if (!letters.match(f.text).hasMatch())
+            continue;
+        int below = -1, above = -1;
+        double bestBelow = 1e9, bestAbove = 1e9;
+        for (int k = 0; k < items.size(); ++k) {
+            if (k == i)
+                continue;
+            const TextItem &o = items[k];
+            if (o.rect.top() > f.rect.center().y() && loop.match(o.text).hasMatch() && stacked(f.rect, o.rect)) {
+                const double d = o.rect.top() - f.rect.bottom();
+                if (d < bestBelow) {
+                    bestBelow = d;
+                    below = k;
+                }
+            } else if (o.rect.bottom() < f.rect.center().y() && area.match(o.text).hasMatch() && stacked(o.rect, f.rect)) {
+                const double d = f.rect.top() - o.rect.bottom();
+                if (d < bestAbove) {
+                    bestAbove = d;
+                    above = k;
+                }
+            }
+        }
+        if (below < 0 || used.contains(i))
+            continue;
+        used.insert(i);
+        IndexedAnnot t;
+        QRectF r = f.rect.united(items[below].rect);
+        QString s = f.text + QLatin1Char(' ') + items[below].text;
+        if (above >= 0) {
+            r = r.united(items[above].rect);
+            s = items[above].text + QLatin1Char(' ') + s;
+        }
+        t.text = s;
+        t.rect = r;
+        t.subtype = QStringLiteral("Instrument tag");
+        t.author = source;
+        out.push_back(t);
+    }
+    return out;
+}
+
 fz_stext_options stextOptions()
 {
     fz_stext_options o;
@@ -163,7 +241,8 @@ fz_stext_options stextOptions()
     return o;
 }
 
-bool extractPageContentText(fz_context *ctx, fz_page *page, QString *text, QVector<QPolygonF> *quads)
+bool extractPageContentText(fz_context *ctx, fz_page *page, QString *text, QVector<QPolygonF> *quads,
+                            QVector<TextItem> *lines)
 {
     fz_stext_page *st = nullptr;
     fz_device *dev = nullptr;
@@ -183,7 +262,7 @@ bool extractPageContentText(fz_context *ctx, fz_page *page, QString *text, QVect
     fz_catch(ctx)
         ok = false;
     if (ok && st)
-        flattenStext(st->first_block, *text, quads);
+        flattenStext(st->first_block, *text, quads, lines);
     fz_drop_stext_page(ctx, st);
     return ok;
 }
@@ -266,7 +345,9 @@ IndexedFilePtr TextIndex::get(const QString &pathIn, const std::atomic<bool> *ca
             fz_catch(ctx)
                 page = nullptr;
             if (page) {
-                extractPageContentText(ctx, page, &f->pages[i].text, nullptr);
+                QVector<TextItem> lines;
+                extractPageContentText(ctx, page, &f->pages[i].text, nullptr, &lines);
+                f->pages[i].tags = assembleStackedTags(lines, QStringLiteral("text"));
                 if (pdf) {
                     struct Raw { std::string t, s, a; fz_rect r; };
                     std::vector<Raw> raw;
@@ -289,10 +370,16 @@ IndexedFilePtr TextIndex::get(const QString &pathIn, const std::atomic<bool> *ca
                     fz_catch(ctx) {}
                     auto &annots = f->pages[i].annots;
                     annots.reserve(int(raw.size()));
-                    for (const auto &r : raw)
+                    QVector<TextItem> shx;
+                    for (const auto &r : raw) {
                         annots.push_back({ QString::fromUtf8(r.t.c_str()), QString::fromUtf8(r.s.c_str()),
                                            QString::fromUtf8(r.a.c_str()),
                                            QRectF(r.r.x0, r.r.y0, r.r.x1 - r.r.x0, r.r.y1 - r.r.y0) });
+                        if (annots.last().text.size() <= 12)
+                            shx.append({ annots.last().text.trimmed(), annots.last().rect });
+                    }
+                    // AutoCAD SHX text keeps each bubble line as its own comment: assemble those too.
+                    f->pages[i].tags += assembleStackedTags(shx, QStringLiteral("comments"));
                 }
                 fz_drop_page(ctx, page);
             }
@@ -366,6 +453,21 @@ QString stripDiacritics(const QString &s, QVector<int> *map)
     return out;
 }
 
+static bool isTagSeparator(QChar c)
+{
+    return c.isSpace() || c == QLatin1Char('-') || c == QLatin1Char('_') || c == QLatin1Char('/');
+}
+
+// Short queries made of letters, digits and separators with at least one digit, e.g. PIT-601, 200 TIT 406.
+static bool looksLikeTagQuery(const QString &t)
+{
+    static const QRegularExpression re(QStringLiteral("^[A-Za-z0-9\"]+([\\s\\-_/]+[A-Za-z0-9\"]+)*$"));
+    bool digit = false;
+    for (QChar c : t)
+        digit |= c.isDigit();
+    return digit && t.size() <= 40 && re.match(t.trimmed()).hasMatch();
+}
+
 Matcher::Matcher(const SearchOptions &o)
     : m_opts(o)
 {
@@ -379,10 +481,26 @@ Matcher::Matcher(const SearchOptions &o)
                 pat += QStringLiteral("[^\\s]*");
             else if (c == QLatin1Char('?'))
                 pat += QStringLiteral("[^\\s]");
+            else if (isTagSeparator(c))
+                pat += QStringLiteral("[\\s\\-_/]*");
             else
                 pat += QRegularExpression::escape(QString(c));
         }
         // '*' and '?' never cross white space, so a wildcard stays inside one tag.
+    } else if (looksLikeTagQuery(text)) {
+        // Tag queries ignore how the parts are joined: PIT-601, PIT 601 and PIT601 all match.
+        // Also split where letters meet digits, so PIT601 finds a bubble printed as PIT over 601.
+        QString spaced;
+        for (int i = 0; i < text.size(); ++i) {
+            if (i > 0 && ((text[i].isDigit() && text[i - 1].isLetter()) || (text[i].isLetter() && text[i - 1].isDigit())))
+                spaced += QLatin1Char(' ');
+            spaced += text[i];
+        }
+        const QStringList parts = spaced.split(QRegularExpression(QStringLiteral("[\\s\\-_/]+")), Qt::SkipEmptyParts);
+        QStringList esc;
+        for (const QString &p : parts)
+            esc << QRegularExpression::escape(p);
+        pat = esc.join(QStringLiteral("[\\s\\-_/]*"));
     } else {
         // Literal; collapse runs of whitespace so a query matches across line-wrapped OCR spacing.
         const QStringList parts = text.simplified().split(QLatin1Char(' '), Qt::SkipEmptyParts);
@@ -475,6 +593,26 @@ QVector<SearchHit> searchIndexed(const IndexedFile &f, const Matcher &m, int max
                 h.detail = a.subtype + (a.author.isEmpty() ? QString() : QStringLiteral(" - ") + a.author);
                 hits.push_back(h);
             }
+        }
+    }
+    // Instrument bubble tags (stacked lines joined), searched with page text or comments.
+    for (int p = 0; p < f.pages.size() && hits.size() < maxHits; ++p) {
+        for (const IndexedAnnot &t : f.pages[p].tags) {
+            if (t.author == QLatin1String("text") ? !o.pageText : !o.comments)
+                continue;
+            const QVector<MatchSpan> spans = m.find(t.text);
+            if (spans.isEmpty())
+                continue;
+            SearchHit h;
+            h.path = f.path;
+            h.page = p;
+            h.source = SearchHit::Tag;
+            h.context = t.text;
+            h.ctxStart = spans.first().start;
+            h.ctxLength = spans.first().length;
+            h.rect = t.rect;
+            h.detail = QStringLiteral("Instrument tag (from %1)").arg(t.author);
+            hits.push_back(h);
         }
     }
     if (o.bookmarks) {

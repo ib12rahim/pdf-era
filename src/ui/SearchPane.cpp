@@ -347,6 +347,7 @@ void SearchPane::addHits(const QString &path, const QVector<SearchHit> &hits, in
             case SearchHit::Comment: src = tr("comment"); break;
             case SearchHit::Bookmark: src = tr("bookmark"); break;
             case SearchHit::DocInfo: src = tr("properties"); break;
+            case SearchHit::Tag: src = tr("instrument tag"); break;
             default: break;
             }
             it->setData(0, HtmlRole,
@@ -408,7 +409,7 @@ void SearchPane::exportCsv()
         for (int k = 0; k < fi->childCount(); ++k) {
             const SearchHit h = fi->child(k)->data(0, HitRole).value<SearchHit>();
             const char *src = h.source == SearchHit::Comment ? "comment" : h.source == SearchHit::Bookmark ? "bookmark"
-                                                             : h.source == SearchHit::DocInfo ? "properties" : "text";
+                              : h.source == SearchHit::DocInfo ? "properties" : h.source == SearchHit::Tag ? "instrument tag" : "text";
             out << q(QDir::toNativeSeparators(h.path)) << ',' << (h.page + 1) << ',' << src << ','
                 << q(h.context.mid(h.ctxStart, h.ctxLength)) << ',' << q(h.context) << '\n';
         }

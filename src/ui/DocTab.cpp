@@ -182,7 +182,7 @@ void DocTab::onFindDone()
 
 QVector<QPolygonF> DocTab::polysForHit(const SearchHit &h, const Matcher &m)
 {
-    if (h.source == SearchHit::Comment) {
+    if (h.source == SearchHit::Comment || h.source == SearchHit::Tag) {
         const QRectF r = h.rect.adjusted(-1, -1, 1, 1);
         return { QPolygonF(r) };
     }
@@ -235,7 +235,7 @@ void DocTab::updateVisibleHighlights()
                 polys += q;
         }
         for (const SearchHit &h : m_hits)
-            if (h.page == p && h.source == SearchHit::Comment)
+            if (h.page == p && (h.source == SearchHit::Comment || h.source == SearchHit::Tag))
                 polys << QPolygonF(h.rect.adjusted(-1, -1, 1, 1));
         m_pageHighlights.insert(p, polys);
         changed = true;

@@ -29,6 +29,11 @@ for i in range(4):
         a.set_flags(pymupdf.PDF_ANNOT_IS_READ_ONLY)
         a.update()
         doc.xref_set_key(a.xref, "AP", "null")
+    # instrument bubble: area / function / loop stacked in a circle
+    page.draw_circle((600, 520), 22, width=1)
+    page.insert_text((588, 510), "200", fontsize=8)
+    page.insert_text((588, 523), f"PIT", fontsize=8)
+    page.insert_text((588, 536), f"60{i+1}", fontsize=8)
     ft = page.add_freetext_annot(pymupdf.Rect(900, 600, 1080, 640), f"25{i}-UT-00{i+1}", fontsize=16)
     ft.update()
 doc[3].set_rotation(90)

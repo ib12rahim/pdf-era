@@ -25,7 +25,18 @@ struct IndexedAnnot {
 struct IndexedPage {
     QString text;
     QVector<IndexedAnnot> annots;
+    QVector<IndexedAnnot> tags; // instrument bubble tags assembled from stacked lines, e.g. "200 TIT 406"
 };
+
+// A short line of text with its box (page space), used to assemble stacked instrument tags.
+struct TextItem {
+    QString text;
+    QRectF rect;
+};
+
+// Instrument bubbles print the tag as stacked lines (optional area number / function letters /
+// loop number). Join each stack into one searchable string such as "200 TIT 406".
+QVector<IndexedAnnot> assembleStackedTags(const QVector<TextItem> &items, const QString &source);
 
 struct IndexedFile {
     QString path;
@@ -40,7 +51,8 @@ struct IndexedFile {
 using IndexedFilePtr = std::shared_ptr<const IndexedFile>;
 
 // Page content text (no annotation appearances) with optional per-char quads.
-bool extractPageContentText(fz_context *ctx, fz_page *page, QString *text, QVector<QPolygonF> *quads);
+bool extractPageContentText(fz_context *ctx, fz_page *page, QString *text, QVector<QPolygonF> *quads,
+                            QVector<TextItem> *lines = nullptr);
 
 // stext options used everywhere so match indices agree between index and viewer.
 fz_stext_options stextOptions();
@@ -87,7 +99,7 @@ private:
 QString stripDiacritics(const QString &s, QVector<int> *map);
 
 struct SearchHit {
-    enum Source { PageText, Comment, Bookmark, DocInfo };
+    enum Source { PageText, Comment, Bookmark, DocInfo, Tag };
     QString path;
     int page = -1;
     Source source = PageText;

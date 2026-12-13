@@ -150,7 +150,8 @@ int main(int argc, char **argv)
             for (const SearchHit &h : hits) {
                 if (shown++ >= 12)
                     break;
-                const char *src = h.source == SearchHit::PageText ? "text" : h.source == SearchHit::Comment ? "comment" : "bookmark";
+                const char *src = h.source == SearchHit::PageText ? "text" : h.source == SearchHit::Comment ? "comment"
+                                : h.source == SearchHit::Tag ? "tag" : "bookmark";
                 out << "  p" << (h.page + 1) << " [" << src << "] " << h.context.mid(h.ctxStart, h.ctxLength)
                     << " | " << h.context.simplified().left(90) << "\n";
             }
