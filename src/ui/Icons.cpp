@@ -189,25 +189,10 @@ QIcon Icons::appIcon()
     static QIcon icon;
     if (!icon.isNull())
         return icon;
-    // PDF ERA mark: violet page with a folded corner and a cyan reference line.
-    const QString svg = QStringLiteral(
-        "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 64 64\">"
-        "<path d=\"M12 4h28l14 14v40a2 2 0 0 1-2 2H12a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2z\" fill=\"#8e4fd6\"/>"
-        "<path d=\"M40 4v12a2 2 0 0 0 2 2h12z\" fill=\"#c9a2f2\"/>"
-        "<path d=\"M18 46V30h10v-8h14\" fill=\"none\" stroke=\"#6c63ff\" stroke-width=\"7\" stroke-opacity=\"0.75\" stroke-linejoin=\"miter\"/>"
-        "<path d=\"M18 46V30h10v-8h14\" fill=\"none\" stroke=\"#7fd8ff\" stroke-width=\"1.4\"/>"
-        "<circle cx=\"42\" cy=\"22\" r=\"2.2\" fill=\"#7fd8ff\"/>"
-        "<text x=\"32\" y=\"58\" font-family=\"Segoe UI, Arial\" font-size=\"11\" font-weight=\"700\" fill=\"#ffffff\" text-anchor=\"middle\">ERA</text>"
-        "</svg>");
-    QSvgRenderer r(svg.toUtf8());
-    for (int px : { 16, 24, 32, 48, 64, 128, 256 }) {
-        QPixmap pm(px, px);
-        pm.fill(Qt::transparent);
-        QPainter p(&pm);
-        p.setRenderHint(QPainter::Antialiasing);
-        r.render(&p);
-        icon.addPixmap(pm);
-    }
+    // The PDF ERA logo: the red page with the ribbon P. Pre-scaled for crisp small sizes.
+    const QImage src(QStringLiteral(":/icons/app-logo.png"));
+    for (int px : { 16, 20, 24, 32, 40, 48, 64, 128, 256, 512 })
+        icon.addPixmap(QPixmap::fromImage(src.scaled(px, px, Qt::KeepAspectRatio, Qt::SmoothTransformation)));
     return icon;
 }
 

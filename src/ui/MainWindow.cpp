@@ -621,7 +621,8 @@ void MainWindow::buildRibbon()
 
     QHash<AnnotKind, QAction *> by;
     for (auto it = m_commentActs.cbegin(); it != m_commentActs.cend(); ++it)
-        by.insert(it.value(), it.key());
+        if (it.key() != aLineHighlight && it.key() != aLimitFlag) // P&ID variants of Polyline / Stamp
+            by.insert(it.value(), it.key());
 
     // Home: the everyday tools, as in PDF-XChange.
     RibbonPage *home = m_ribbon->addTab(tr("Home"));
@@ -1077,10 +1078,17 @@ void MainWindow::buildStartPage()
     m_startPage->setAttribute(Qt::WA_StyledBackground);
     auto *outer = new QVBoxLayout(m_startPage);
     outer->setContentsMargins(60, 40, 60, 40);
+    auto *head = new QHBoxLayout;
+    auto *logo = new QLabel(m_startPage);
+    logo->setPixmap(Icons::appIcon().pixmap(64, 64));
+    head->addWidget(logo);
+    head->addSpacing(12);
     auto *title = new QLabel(tr("PDF ERA"), m_startPage);
     title->setObjectName(QStringLiteral("StartTitle"));
-    outer->addWidget(title);
-    auto *sub = new QLabel(tr("Viewer, search and OCR for engineering documents - Phase 1"), m_startPage);
+    head->addWidget(title);
+    head->addStretch();
+    outer->addLayout(head);
+    auto *sub = new QLabel(tr("PDF reader and editor for engineering drawings - viewer, search, OCR, comments, editing and P&ID tools"), m_startPage);
     sub->setStyleSheet(QStringLiteral("color: gray"));
     outer->addWidget(sub);
     outer->addSpacing(20);
@@ -1773,13 +1781,16 @@ void MainWindow::applyTheme(bool dark)
 
 void MainWindow::showAbout()
 {
-    QMessageBox::about(this, tr("About PDF ERA"),
-                       tr("<h3>PDF ERA %1</h3>"
-                          "<p>PDF reader, search and OCR for engineering documents.</p>"
-                          "<p>Phase 1: viewer, search, OCR.</p>"
+    QMessageBox box(this);
+    box.setWindowTitle(tr("About PDF ERA"));
+    box.setIconPixmap(QPixmap(QStringLiteral(":/icons/app-logo-full.png")).scaledToHeight(150, Qt::SmoothTransformation));
+    box.setText(tr("<h3>PDF ERA %1</h3>"
+                          "<p>PDF reader and editor for engineering drawings: viewer, search, OCR, comments, "
+                          "page and content editing, P&amp;ID tools.</p>"
                           "<p>Built on MuPDF (Artifex, AGPL-3.0), Tesseract OCR (Apache-2.0) and Qt (LGPL-3.0). "
                           "PDF ERA is licensed under AGPL-3.0; source: github.com/ib12rahim/pdf-era</p>")
                            .arg(QStringLiteral(ERA_VERSION)));
+    box.exec();
 }
 
 void MainWindow::showShortcuts()
