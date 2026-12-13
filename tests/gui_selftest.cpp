@@ -248,6 +248,7 @@ int main(int argc, char **argv)
     int n = again ? again->annotations(0).size() : -1;
     printf("comments after reopen: %d\n", n);
     check(n >= 4, "comments saved into the file");
+    again.reset(); // on Windows an open handle locks the file and the next Save would ask where to write
 
     // ---------------------------------------------------------------- Phase 3: page content and pages
     auto action = [&](const char *text) -> QAction * {
@@ -391,6 +392,7 @@ int main(int argc, char **argv)
     QTest::qWait(150);
     DocPtr last = PdfDocument::open(file, &err);
     check(last && last->contentText(tctx(), 0).text.contains(QStringLiteral("PROCESS LINE, MINOR")), "edited text saved");
+    last.reset();
 
     // ---------------------------------------------------------------- Phase 4: P&ID tools
     auto annotsOf = [&](std::function<bool(const AnnotInfo &)> pred) {
