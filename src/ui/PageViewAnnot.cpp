@@ -448,6 +448,17 @@ bool PageView::annotMousePress(QMouseEvent *e)
 
     // Handles of the selection first.
     const int h = hitHandle(e->position());
+    if (h >= 100 && (e->modifiers() & Qt::AltModifier)) {
+        // Alt+click on a vertex removes it.
+        AnnotInfo g = annotById(m_annPage, m_annSel.first());
+        const int i = h - 100;
+        const int minPts = g.kind == AnnotKind::Polyline ? 2 : 3;
+        if (isPolyKind(g.kind) && g.points.size() > minPts && i < g.points.size()) {
+            g.points.remove(i);
+            m_doc->setAnnotGeometry(g);
+        }
+        return true;
+    }
     if (h >= 0) {
         m_ad = AdHandle;
         m_handle = h;
