@@ -906,7 +906,7 @@ bool CommentsPane::exportPdf(const QString &path, QString *error)
     }
     const QRectF area(0, 0, w.width(), w.height());
     const QColor ink(0x20, 0x26, 0x2e), muted(0x6a, 0x72, 0x7c), rule(0xc8, 0xcd, 0xd3), band(0xee, 0xf1, 0xf4);
-    QFont base(QStringLiteral("Segoe UI"));
+    QFont base(QStringLiteral("Arial")); // embedded as a TrueType subset, so the summary stays searchable
     base.setStyleHint(QFont::SansSerif);
     auto font = [&](double pt, bool bold = false) {
         QFont f = base;
