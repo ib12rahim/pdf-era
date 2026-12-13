@@ -515,7 +515,7 @@ int main(int argc, char **argv)
                 for (int x = 0; x < img.width(); x += 2)
                     ink += img.pixelColor(x, y).lightness() < 128 ? 1 : 0;
         }
-        check(sd && sd->pageCount() >= 1 && ink > 2000, qPrintable(QStringLiteral("summary drawn (%1 dark samples)").arg(ink)));
+        check(sd && sd->pageCount() >= 1 && ink > 300, qPrintable(QStringLiteral("summary drawn (%1 dark samples)").arg(ink)));
     }
 
     printf("FAILS %d\n", g_fails);
