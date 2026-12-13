@@ -25,7 +25,7 @@ std::list<IndexedFilePtr> g_mem; // LRU, front = newest
 constexpr int kMemFiles = 24;
 QString g_cacheDir;
 constexpr quint32 kMagic = 0x45524149; // "ERAI"
-constexpr quint32 kVersion = 3;
+constexpr quint32 kVersion = 4;
 
 QString cacheFileFor(const QString &path)
 {
@@ -348,6 +348,21 @@ IndexedFilePtr TextIndex::get(const QString &pathIn, const std::atomic<bool> *ca
                 QVector<TextItem> lines;
                 extractPageContentText(ctx, page, &f->pages[i].text, nullptr, &lines);
                 f->pages[i].tags = assembleStackedTags(lines, QStringLiteral("text"));
+                // Stacks the page text already reads in order (PDF ERA's own OCR writes bubbles that way)
+                // are found by the page-text search; keep only the others, so a tag is not listed twice.
+                {
+                    const QString &pt = f->pages[i].text;
+                    auto &tg = f->pages[i].tags;
+                    tg.erase(std::remove_if(tg.begin(), tg.end(), [&](const IndexedAnnot &t) {
+                                 const QStringList parts = t.text.split(QLatin1Char(' '), Qt::SkipEmptyParts);
+                                 QStringList esc;
+                                 for (const QString &x : parts)
+                                     esc << QRegularExpression::escape(x);
+                                 const QRegularExpression re(QStringLiteral("(?<![A-Za-z0-9])") + esc.join(QStringLiteral("\\s+"))
+                                                             + QStringLiteral("(?![A-Za-z0-9])"));
+                                 return re.match(pt).hasMatch();
+                             }), tg.end());
+                }
                 if (pdf) {
                     struct Raw { std::string t, s, a; fz_rect r; };
                     std::vector<Raw> raw;

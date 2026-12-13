@@ -1,5 +1,6 @@
 #include "OcrEngine.h"
 #include "TextIndex.h"
+#include "GlyphlessFont.h"
 
 #include <tesseract/baseapi.h>
 
@@ -1165,26 +1166,18 @@ static QVector<OcrWord> recognizeWithSession(TessSession &s, fz_context *ctx, fz
                         qWarning("bubble conf=%.0f '%s' at %.1f,%.1f d=%.1f", conf, qPrintable(rows.join(QLatin1Char('/'))),
                                  pr.center().x(), pr.center().y(), pr.width());
 #endif
-                    // Written as one line across the middle of the bubble ("240 PIT 214"), so any PDF viewer
-                    // finds the tag as it is usually typed; PDF ERA also matches PIT-214 and PIT214.
-                    int chars = 0;
-                    for (const QString &t : rows)
-                        chars += t.size() + 1;
-                    const double lx0 = pr.x() + 0.12 * pr.width(), lw = 0.76 * pr.width();
-                    const double ly0 = pr.center().y() - pr.height() / 7, lh = 2 * pr.height() / 7;
-                    double cursor = 0;
+                    // Each row is written where it is printed, so a search highlight sits on the text; the rows
+                    // are written one after another, so "240 PIT 214" still reads as one phrase.
                     ++bubbleGroup;
                     for (int k = 0; k < rows.size(); ++k) {
-                        const double ww = lw * rows[k].size() / chars;
-                        const QRectF r(lx0 + lw * cursor / chars, ly0, ww, lh);
-                        cursor += rows[k].size() + 1;
+                        const QRectF r = rowBoxes[k];
                         Candidate c;
                         c.w.text = rows[k];
                         c.w.quad = QPolygonF({ r.topLeft(), r.topRight(), r.bottomRight(), r.bottomLeft() });
                         c.w.confidence = float(conf);
                         c.w.rotation = 0;
                         c.box = r;
-                        c.score = 1e6 - k; // keeps the row order among equal bubbles
+                        c.score = 1e6 - k;
                         c.bubble = true;
                         c.group = bubbleGroup;
                         cands.push_back(std::move(c));
@@ -1275,7 +1268,7 @@ static QVector<OcrWord> recognizeWithSession(TessSession &s, fz_context *ctx, fz
         for (const Candidate *o : kept)
             if (o->group == k->group)
                 g.push_back(o);
-        std::sort(g.begin(), g.end(), [](const Candidate *a, const Candidate *b) { return a->box.x() < b->box.x(); });
+        std::sort(g.begin(), g.end(), [](const Candidate *a, const Candidate *b) { return a->box.y() < b->box.y(); });
         for (const Candidate *o : g)
             result.push_back(o->w);
     }
@@ -1301,10 +1294,10 @@ QVector<OcrWord> OcrEngine::recognizePage(fz_context *ctx, fz_document *doc, int
 
 static pdf_obj *createGlyphlessFont(fz_context *ctx, pdf_document *doc, const QString &tessdata)
 {
-    QByteArray ttf;
-    QFile f(tessdata + QStringLiteral("/pdf.ttf"));
-    if (f.open(QIODevice::ReadOnly))
-        ttf = f.readAll();
+    Q_UNUSED(tessdata);
+    // Our own glyph-less font (tools/make_glyphless_font.py): 1000 units per em and one glyph 500 x 1000
+    // from the baseline up, with matching ascent in every table, so highlights match the OCR boxes.
+    const QByteArray ttf = QByteArray::fromRawData(reinterpret_cast<const char *>(kGlyphlessFont), int(kGlyphlessFontSize));
     pdf_obj *type0 = nullptr;
     fz_buffer *buf = nullptr;
     fz_var(buf);
@@ -1531,7 +1524,7 @@ bool OcrEngine::writeTextLayer(fz_context *ctx, pdf_document *doc, int page, con
             *error = QStringLiteral("Cannot create OCR font");
         return false;
     }
-    const bool unicode = QFileInfo::exists(tessdata + QStringLiteral("/pdf.ttf"));
+    const bool unicode = true;
     const bool ok = writeLayer(ctx, doc, page, words, font, unicode, error);
     pdf_drop_obj(ctx, font);
     return ok;
@@ -1585,7 +1578,7 @@ OcrReport OcrEngine::ocrFile(const QString &input, const QString &output, const 
     rep.pagesTotal = pages.size();
 
     pdf_obj *font = nullptr;
-    bool unicodeFont = QFileInfo::exists(o.tessdata + QStringLiteral("/pdf.ttf"));
+    bool unicodeFont = true;
     {
         std::unique_ptr<TessSession> session;
         for (int idx = 0; idx < pages.size(); ++idx) {
