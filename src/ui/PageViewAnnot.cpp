@@ -935,7 +935,7 @@ void PageView::paintAnnotOverlay(QPainter &p, int page, const QTransform &t)
     p.save();
     p.setRenderHint(QPainter::Antialiasing, true);
     const double s = pxPerPoint();
-    const QColor ref(0, 170, 255);
+    const QColor ref(0, 170, 255, 170); // see-through, so a thin stroke under it stays visible
 
     // Drawing in progress (preview in the tool's style).
     if (page == m_drawPage && (m_ad == AdDraw || m_ad == AdPoly) && !m_drawPts.isEmpty()) {

@@ -295,7 +295,8 @@ void applyStyle(fz_context *ctx, pdf_annot *a, const AnnotStyle &s, int fields)
             colorArray(s.fill, c);
             pdf_set_annot_interior_color(ctx, a, 3, c);
         } else {
-            pdf_set_annot_interior_color(ctx, a, 0, c);
+            // No fill: remove /IC (an empty array confuses some viewers).
+            pdf_dict_del(ctx, pdf_annot_obj(ctx, a), PDF_NAME(IC));
         }
     }
     if (fields & StyleOpacity)
@@ -524,6 +525,7 @@ int PdfDocument::createAnnot(const AnnotInfo &in, QString *error)
             }
             if (in.rotation != 0)
                 pdf_dict_put_int(ctx, o, PDF_NAME(Rotate), qRound(in.rotation));
+            pdf_set_annot_creation_date(ctx, a, time(nullptr));
             pdf_set_annot_modification_date(ctx, a, time(nullptr));
             pdf_update_annot(ctx, a);
             fixStampRotation(ctx, a);
