@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.21)
 
-project(PDFERA VERSION 0.1.1 LANGUAGES C CXX)
+project(PDFERA VERSION 0.2.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -84,3 +84,12 @@ if(ERA_TESTS)
 endif()
 
 install(TARGETS pdf-era RUNTIME DESTINATION .)
+
+# GUI self-test of the comment tools (offscreen; not shipped).
+find_package(Qt6 COMPONENTS Test QUIET)
+if(Qt6Test_FOUND)
+    add_executable(era-guitest tests/gui_selftest.cpp ${ERA_UI_SOURCES} ${ERA_PLATFORM_SOURCES} ${ERA_RESOURCES})
+    target_link_libraries(era-guitest PRIVATE $<$<PLATFORM_ID:Windows>:dbghelp dwmapi>)
+    target_include_directories(era-guitest PRIVATE src)
+    target_link_libraries(era-guitest PRIVATE era_core Qt6::Widgets Qt6::Svg Qt6::Concurrent Qt6::PrintSupport Qt6::Network Qt6::Test)
+endif()

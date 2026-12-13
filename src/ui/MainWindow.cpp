@@ -4,6 +4,7 @@
 #include "PageView.h"
 #include "Panes.h"
 #include "SearchPane.h"
+#include "CommentPanes.h"
 #include "OcrDialog.h"
 #include "Icons.h"
 #include "Theme.h"
@@ -64,6 +65,7 @@ MainWindow::MainWindow(QWidget *parent)
     setAcceptDrops(true);
     resize(1440, 900);
     buildActions();
+    buildCommentActions();
     buildCentral();
     buildRibbon();
     buildStatusBar();
@@ -246,6 +248,11 @@ void MainWindow::buildActions()
         PageView *v = currentView();
         if (!v)
             return;
+        if (m_commentActs.contains(a)) {
+            v->setKeepTool(aKeepTool->isChecked());
+            v->setCommentTool(m_commentActs.value(a));
+            return;
+        }
         if (a == aHand) v->setTool(PageView::HandTool);
         else if (a == aSelect) v->setTool(PageView::SelectTextTool);
         else if (a == aSnapshot) v->setTool(PageView::SnapshotTool);
@@ -342,6 +349,182 @@ void MainWindow::buildActions()
     connect(ribbonToggle, &QAction::triggered, this, [this] { m_ribbon->setCollapsed(!m_ribbon->isCollapsed()); });
 }
 
+void MainWindow::buildCommentActions()
+{
+    aSave = act(tr("Save"), QStringLiteral("save"), QKeySequence::Save, tr("Save comments into the PDF (only the changes are appended)"));
+    aUndo = act(tr("Undo"), QStringLiteral("undo"), QKeySequence::Undo);
+    aRedo = act(tr("Redo"), QStringLiteral("redo"), QKeySequence(Qt::CTRL | Qt::Key_Y));
+    connect(aSave, &QAction::triggered, this, &MainWindow::onSave);
+    connect(aUndo, &QAction::triggered, this, [this] { if (auto t = currentTab()) t->document()->undo(); });
+    connect(aRedo, &QAction::triggered, this, [this] { if (auto t = currentTab()) t->document()->redo(); });
+
+    struct Def { const char *text; const char *icon; AnnotKind kind; const char *tip; };
+    const Def defs[] = {
+        { QT_TR_NOOP("Note"), "note", AnnotKind::Note, QT_TR_NOOP("Sticky note") },
+        { QT_TR_NOOP("Highlight"), "highlight", AnnotKind::Highlight, QT_TR_NOOP("Highlight text (on a drawing without text: an area)") },
+        { QT_TR_NOOP("Underline"), "underline", AnnotKind::Underline, nullptr },
+        { QT_TR_NOOP("Strikeout"), "strikeout", AnnotKind::StrikeOut, nullptr },
+        { QT_TR_NOOP("Squiggly"), "squiggly", AnnotKind::Squiggly, nullptr },
+        { QT_TR_NOOP("Replace Text"), "replace-text", AnnotKind::ReplaceText, nullptr },
+        { QT_TR_NOOP("Insert Text"), "insert-text", AnnotKind::InsertText, nullptr },
+        { QT_TR_NOOP("Typewriter"), "typewriter", AnnotKind::Typewriter, QT_TR_NOOP("Text without a border") },
+        { QT_TR_NOOP("Text Box"), "textbox", AnnotKind::TextBox, nullptr },
+        { QT_TR_NOOP("Callout"), "callout", AnnotKind::Callout, QT_TR_NOOP("Press where the callout points, release where the text goes") },
+        { QT_TR_NOOP("Line"), "line", AnnotKind::Line, QT_TR_NOOP("Shift: 0 / 45 / 90 degrees") },
+        { QT_TR_NOOP("Arrow"), "arrow", AnnotKind::Arrow, QT_TR_NOOP("Shift: 0 / 45 / 90 degrees") },
+        { QT_TR_NOOP("Polyline"), "polyline", AnnotKind::Polyline, QT_TR_NOOP("Click each vertex, double-click or Enter to finish; Shift: 0 / 45 / 90 degrees; Backspace: undo vertex") },
+        { QT_TR_NOOP("Polygon"), "polygon", AnnotKind::Polygon, QT_TR_NOOP("Click each vertex, double-click or Enter to finish") },
+        { QT_TR_NOOP("Rectangle"), "rectangle", AnnotKind::Rectangle, nullptr },
+        { QT_TR_NOOP("Oval"), "oval", AnnotKind::Oval, nullptr },
+        { QT_TR_NOOP("Cloud"), "cloud", AnnotKind::Cloud, QT_TR_NOOP("Revision cloud: click each corner, double-click to finish") },
+        { QT_TR_NOOP("Pencil"), "pencil", AnnotKind::Pencil, nullptr },
+        { QT_TR_NOOP("Area\nHighlight"), "area-highlight", AnnotKind::AreaHighlight, QT_TR_NOOP("Mark an area of the drawing") },
+        { QT_TR_NOOP("Stamp"), "stamp", AnnotKind::Stamp, QT_TR_NOOP("Click or drag to place the stamp") },
+    };
+    for (const Def &d : defs) {
+        QAction *a = act(tr(d.text), QString::fromLatin1(d.icon), QKeySequence(), d.tip ? tr(d.tip) : QString());
+        a->setCheckable(true);
+        m_toolGroup->addAction(a);
+        m_commentActs.insert(a, d.kind);
+        if (d.kind == AnnotKind::Stamp)
+            aStamp = a;
+    }
+    // Stamp menu: the standard review stamps.
+    auto *stampMenu = new QMenu(this);
+    for (const QString &n : { QStringLiteral("Approved"), QStringLiteral("Experimental"), QStringLiteral("NotApproved"),
+                              QStringLiteral("AsIs"), QStringLiteral("Expired"), QStringLiteral("NotForPublicRelease"),
+                              QStringLiteral("Confidential"), QStringLiteral("Final"), QStringLiteral("Sold"),
+                              QStringLiteral("Departmental"), QStringLiteral("ForComment"), QStringLiteral("TopSecret"),
+                              QStringLiteral("Draft"), QStringLiteral("ForPublicRelease") }) {
+        QAction *sa = stampMenu->addAction(n);
+        connect(sa, &QAction::triggered, this, [this, n] {
+            if (auto v = currentView()) {
+                v->setStampName(n);
+                aStamp->setChecked(true);
+                v->setCommentTool(AnnotKind::Stamp);
+            }
+        });
+    }
+    aStamp->setMenu(stampMenu);
+
+    aKeepTool = act(tr("Keep Tool Selected"), QStringLiteral("keep-tool"), QKeySequence(), tr("Stay on the comment tool after each comment"));
+    aKeepTool->setCheckable(true);
+    aKeepTool->setChecked(QSettings().value(QStringLiteral("comments/keepTool"), false).toBool());
+    connect(aKeepTool, &QAction::toggled, this, [this](bool on) {
+        QSettings().setValue(QStringLiteral("comments/keepTool"), on);
+        for (int i = 1; i < m_tabs->count(); ++i)
+            if (auto *t = qobject_cast<DocTab *>(m_tabs->widget(i)))
+                t->view()->setKeepTool(on);
+    });
+    aPaneComments = act(tr("Comments Pane"), QStringLiteral("comments"), QKeySequence(), tr("List of all comments"));
+    connect(aPaneComments, &QAction::triggered, this, [this] {
+        setSidePane(m_sideStack->currentIndex() == 4 && m_sideContainer->isVisible() ? -1 : 4);
+    });
+    aPaneFormat = act(tr("Format Pane"), QStringLiteral("format"), QKeySequence(), tr("Format pane"));
+    aPaneFormat->setCheckable(true);
+    connect(aPaneFormat, &QAction::toggled, this, [this](bool on) { showFormatPane(on); });
+    aSummarize = act(tr("Summarize Comments"), QStringLiteral("summarize"), QKeySequence(), tr("Export all comments to a CSV table"));
+    connect(aSummarize, &QAction::triggered, this, [this] {
+        DocTab *t = currentTab();
+        if (!t)
+            return;
+        const QString def = QFileInfo(t->document()->path()).absolutePath() + QLatin1Char('/')
+                            + QFileInfo(t->document()->path()).completeBaseName() + QStringLiteral(" - comments.csv");
+        const QString f = QFileDialog::getSaveFileName(this, tr("Summarize comments"), def, tr("CSV (*.csv)"));
+        if (f.isEmpty())
+            return;
+        m_comments->setView(t->view());
+        QString err;
+        if (m_comments->exportCsv(f, &err))
+            statusBar()->showMessage(tr("Comment summary written to %1").arg(QDir::toNativeSeparators(f)), 6000);
+        else
+            QMessageBox::warning(this, tr("Summarize comments"), err);
+    });
+    aDeleteComment = act(tr("Delete"), QStringLiteral("delete"), QKeySequence(), tr("Delete the selected comments (Del)"));
+    connect(aDeleteComment, &QAction::triggered, this, [this] { if (auto v = currentView()) v->deleteSelectedAnnots(); });
+    aGroup = act(tr("Group"), QStringLiteral("group"), QKeySequence(Qt::CTRL | Qt::Key_G), tr("Group the selected comments"));
+    aUngroup = act(tr("Ungroup"), QStringLiteral("ungroup"), QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_G));
+    connect(aGroup, &QAction::triggered, this, [this] { if (auto v = currentView()) v->groupSelectedAnnots(true); });
+    connect(aUngroup, &QAction::triggered, this, [this] { if (auto v = currentView()) v->groupSelectedAnnots(false); });
+    aCopyComments = new QAction(this);
+    aCopyComments->setShortcut(QKeySequence(Qt::CTRL | Qt::ALT | Qt::Key_C));
+    aPasteComments = new QAction(tr("Paste comments"), this);
+    aPasteComments->setShortcut(QKeySequence::Paste);
+    addAction(aPasteComments);
+    connect(aPasteComments, &QAction::triggered, this, [this] { if (auto v = currentView()) v->pasteAnnots(); });
+}
+
+void MainWindow::showFormatPane(bool on)
+{
+    m_format->setVisible(on);
+    if (aPaneFormat->isChecked() != on) {
+        aPaneFormat->blockSignals(true);
+        aPaneFormat->setChecked(on);
+        aPaneFormat->blockSignals(false);
+    }
+    QSettings().setValue(QStringLiteral("window/formatPane"), on);
+}
+
+void MainWindow::updateTabTitle(DocTab *t)
+{
+    const int i = m_tabs->indexOf(t);
+    if (i < 0)
+        return;
+    const QString name = QFileInfo(t->document()->path()).fileName();
+    const bool dirty = t->document()->isModified();
+    m_tabs->setTabText(i, dirty ? name + QStringLiteral(" *") : name);
+    m_tabs->setTabToolTip(i, QDir::toNativeSeparators(t->document()->path()));
+    if (t == currentTab()) {
+        m_titleLabel->setText(dirty ? name + QStringLiteral(" *") : name);
+        setWindowTitle(QStringLiteral("%1%2 - PDF ERA").arg(name, dirty ? QStringLiteral(" *") : QString()));
+    }
+}
+
+bool MainWindow::confirmClose(int index)
+{
+    auto *t = qobject_cast<DocTab *>(m_tabs->widget(index));
+    if (!t || !t->document()->isModified())
+        return true;
+    m_tabs->setCurrentIndex(index);
+    const auto r = QMessageBox::question(this, tr("Unsaved comments"),
+                                         tr("Save the changes to %1?").arg(QFileInfo(t->document()->path()).fileName()),
+                                         QMessageBox::Save | QMessageBox::Discard | QMessageBox::Cancel, QMessageBox::Save);
+    if (r == QMessageBox::Cancel)
+        return false;
+    if (r == QMessageBox::Save) {
+        QString err;
+        if (!t->document()->save(QString(), true, &err)) {
+            QMessageBox::warning(this, tr("Save"), tr("Could not save: %1").arg(err));
+            return false;
+        }
+    }
+    return true;
+}
+
+void MainWindow::onSave()
+{
+    DocTab *t = currentTab();
+    if (!t || !t->document()->canEditComments())
+        return;
+    if (!t->document()->isModified()) {
+        statusBar()->showMessage(tr("No changes to save"), 3000);
+        return;
+    }
+    QElapsedTimer tm;
+    tm.start();
+    QString err;
+    QApplication::setOverrideCursor(Qt::WaitCursor);
+    const bool ok = t->document()->save(QString(), true, &err);
+    QApplication::restoreOverrideCursor();
+    if (!ok)
+        QMessageBox::warning(this, tr("Save"), tr("Could not save %1\n%2").arg(QDir::toNativeSeparators(t->document()->path()), err));
+    else
+        statusBar()->showMessage(tr("Saved in %1 s").arg(tm.elapsed() / 1000.0, 0, 'f', 1), 4000);
+    updateTabTitle(t);
+    // The search index must see the saved comments.
+    TextIndex::invalidate(t->document()->path());
+}
+
 void MainWindow::buildRibbon()
 {
     auto *top = new QWidget(this);
@@ -360,7 +543,7 @@ void MainWindow::buildRibbon()
     logo->setPixmap(Icons::appIcon().pixmap(22, 22));
     qh->addWidget(logo);
     qh->addSpacing(6);
-    for (QAction *a : { aOpen, aSaveAs, aPrint }) {
+    for (QAction *a : { aOpen, aSave, aPrint, aUndo, aRedo }) {
         auto *b = new QToolButton(quick);
         b->setDefaultAction(a);
         b->setIconSize(QSize(18, 18));
@@ -414,6 +597,7 @@ void MainWindow::buildRibbon()
         if (r.isEmpty())
             recentMenu->addAction(tr("(none)"))->setEnabled(false);
     });
+    fileMenu->addAction(aSave);
     fileMenu->addAction(aSaveAs);
     fileMenu->addAction(aPrint);
     fileMenu->addSeparator();
@@ -442,6 +626,34 @@ void MainWindow::buildRibbon()
     home->addSeparator();
     home->addLarge(aOcr);
     home->finish();
+
+    RibbonPage *comment = m_ribbon->addTab(tr("Comment"));
+    {
+        QHash<AnnotKind, QAction *> by;
+        for (auto it = m_commentActs.cbegin(); it != m_commentActs.cend(); ++it)
+            by.insert(it.value(), it.key());
+        comment->addLarge(aHand);
+        comment->addSeparator();
+        comment->addLarge(by[AnnotKind::Note]);
+        comment->addLarge(by[AnnotKind::Highlight]);
+        comment->addSmallColumn({ by[AnnotKind::Underline], by[AnnotKind::StrikeOut], by[AnnotKind::Squiggly] });
+        comment->addSmallColumn({ by[AnnotKind::ReplaceText], by[AnnotKind::InsertText] });
+        comment->addSeparator();
+        comment->addLarge(by[AnnotKind::Typewriter]);
+        comment->addSmallColumn({ by[AnnotKind::TextBox], by[AnnotKind::Callout] });
+        comment->addSeparator();
+        comment->addSmallColumn({ by[AnnotKind::Line], by[AnnotKind::Arrow], by[AnnotKind::Polyline] });
+        comment->addSmallColumn({ by[AnnotKind::Rectangle], by[AnnotKind::Oval], by[AnnotKind::Polygon] });
+        comment->addSmallColumn({ by[AnnotKind::Cloud], by[AnnotKind::Pencil] });
+        comment->addLarge(by[AnnotKind::AreaHighlight]);
+        comment->addLarge(aStamp);
+        comment->addSeparator();
+        comment->addSmallColumn({ aKeepTool, aUndo, aRedo });
+        comment->addSmallColumn({ aDeleteComment, aGroup, aUngroup });
+        comment->addSmallColumn({ aPaneComments, aPaneFormat, aSummarize });
+        comment->addSeparator();
+        comment->addLarge(aSave);
+    }
 
     RibbonPage *view = m_ribbon->addTab(tr("View"));
     view->addLarge(aHand);
@@ -496,7 +708,7 @@ void MainWindow::buildCentral()
     sv->setContentsMargins(3, 6, 3, 6);
     sv->setSpacing(4);
     const QVector<QPair<QAction *, int>> sideActs = { { aPaneBookmarks, 0 }, { aPanePages, 1 }, { aPaneLayers, 2 },
-                                                      { aPaneAttach, 3 } };
+                                                      { aPaneAttach, 3 }, { aPaneComments, 4 } };
     for (const auto &p : sideActs) {
         auto *b = new QToolButton(m_sideBar);
         b->setIcon(p.first->icon());
@@ -529,6 +741,8 @@ void MainWindow::buildCentral()
     m_sideStack->addWidget(m_thumbs);
     m_sideStack->addWidget(m_layers);
     m_sideStack->addWidget(m_attachments);
+    m_comments = new CommentsPane(m_sideStack);
+    m_sideStack->addWidget(m_comments);
     sc->addWidget(m_sideStack);
     m_sideContainer->setMinimumWidth(180);
 
@@ -550,13 +764,20 @@ void MainWindow::buildCentral()
     m_search->setMinimumWidth(260);
     m_search->hide();
 
+    m_format = new FormatPane(m_splitter);
+    m_format->setMinimumWidth(250);
+    m_format->hide();
+    connect(m_format, &FormatPane::closeRequested, this, [this] { showFormatPane(false); });
+
     m_splitter->addWidget(m_sideContainer);
     m_splitter->addWidget(m_tabs);
     m_splitter->addWidget(m_search);
+    m_splitter->addWidget(m_format);
     m_splitter->setStretchFactor(0, 0);
     m_splitter->setStretchFactor(1, 1);
     m_splitter->setStretchFactor(2, 0);
-    m_splitter->setSizes({ 240, 1000, 340 });
+    m_splitter->setStretchFactor(3, 0);
+    m_splitter->setSizes({ 240, 1000, 340, 280 });
     const QByteArray state = QSettings().value(QStringLiteral("window/splitter")).toByteArray();
     if (!state.isEmpty())
         m_splitter->restoreState(state);
@@ -578,6 +799,8 @@ void MainWindow::setSidePane(int index)
         if (index == 1)
             if (auto v = currentView())
                 m_thumbs->setCurrent(v->currentPage(), v->visibleAreaOnPage(v->currentPage()));
+        if (index == 4)
+            m_comments->reload();
     }
     for (int i = 0; i < m_sideButtons.size(); ++i)
         m_sideButtons[i]->setChecked(index == i && m_sideContainer->isVisible());
@@ -824,6 +1047,62 @@ bool MainWindow::openFile(const QString &pathIn, int page, double zoom)
     connect(v, &PageView::currentPageChanged, this, &MainWindow::onPageChanged);
     connect(v, &PageView::viewChanged, this, &MainWindow::onViewChanged);
     connect(tab, &DocTab::statusMessage, this, [this](const QString &m) { statusBar()->showMessage(m, 6000); });
+    connect(v, &PageView::statusMessage, this, [this](const QString &m) { statusBar()->showMessage(m, 6000); });
+    v->setKeepTool(aKeepTool->isChecked());
+    v->document()->setAuthor(QSettings().value(QStringLiteral("comments/author"), qEnvironmentVariable("USERNAME", qEnvironmentVariable("USER"))).toString());
+    connect(v, &PageView::commentToolDone, this, [this, v] {
+        if (v == currentView())
+            aHand->setChecked(true);
+    });
+    connect(v, &PageView::annotSelectionChanged, this, [this, v] {
+        if (v != currentView())
+            return;
+        // The Format pane opens with the first selected comment, as in Foxit.
+        if (!v->selectedAnnots().isEmpty() && !m_format->isVisible() && QSettings().value(QStringLiteral("comments/autoFormat"), true).toBool())
+            showFormatPane(true);
+        updateActions();
+    });
+    connect(v, &PageView::annotContextMenu, this, [this, v](QPoint gp) {
+        QMenu m(this);
+        const auto sel = v->selectedAnnotInfos();
+        if (sel.size() == 1 && (sel.first().kind == AnnotKind::Note || sel.first().kind == AnnotKind::TextBox
+                                || sel.first().kind == AnnotKind::Typewriter || sel.first().kind == AnnotKind::Callout))
+            m.addAction(tr("Edit Text"), [v, a = sel.first()] { v->editAnnotText(a.page, a.obj); });
+        if (sel.size() == 1)
+            m.addAction(Icons::get(QStringLiteral("comments")), tr("Reply..."), [this, v, a = sel.first()] {
+                bool ok = false;
+                const QString r = QInputDialog::getMultiLineText(this, tr("Reply"), tr("Reply to %1").arg(annotKindName(a.kind)), QString(), &ok);
+                if (ok && !r.trimmed().isEmpty())
+                    v->document()->addReply(a.page, a.obj, r.trimmed());
+            });
+        m.addAction(Icons::get(QStringLiteral("format")), tr("Properties"), [this] { showFormatPane(true); });
+        m.addSeparator();
+        m.addAction(Icons::get(QStringLiteral("copy")), tr("Copy"), QKeySequence::Copy, [v] { v->copySelectedAnnots(); });
+        m.addAction(tr("Duplicate"), [v] { v->duplicateSelectedAnnots(); });
+        m.addAction(Icons::get(QStringLiteral("delete")), tr("Delete"), QKeySequence::Delete, [v] { v->deleteSelectedAnnots(); });
+        m.addSeparator();
+        if (sel.size() > 1)
+            m.addAction(Icons::get(QStringLiteral("group")), tr("Group"), [v] { v->groupSelectedAnnots(true); });
+        bool grouped = false, locked = false;
+        for (const auto &a : sel) {
+            grouped = grouped || a.groupChild;
+            locked = locked || a.locked;
+        }
+        if (grouped || sel.size() > 1)
+            m.addAction(Icons::get(QStringLiteral("ungroup")), tr("Ungroup"), [v] { v->groupSelectedAnnots(false); });
+        m.addAction(Icons::get(QStringLiteral("lock")), locked ? tr("Unlock") : tr("Lock"), [v, locked] { v->lockSelectedAnnots(!locked); });
+        if (sel.size() == 1)
+            m.addAction(tr("Set Current Properties as Default"), [a = sel.first(), this] {
+                PageView::setDefaultStyle(a.kind, a.style);
+                statusBar()->showMessage(tr("Default for %1 updated").arg(annotKindName(a.kind)), 4000);
+            });
+        m.exec(gp);
+    });
+    connect(doc.get(), &PdfDocument::annotationsChanged, this, [this, tab](int) {
+        updateTabTitle(tab);
+        updateActions();
+    });
+    connect(doc.get(), &PdfDocument::saved, this, [this, tab] { updateTabTitle(tab); });
     const int idx = m_tabs->addTab(tab, Icons::get(QStringLiteral("properties")), QFileInfo(path).fileName());
     m_tabs->setTabToolTip(idx, QDir::toNativeSeparators(path));
     m_tabs->setCurrentIndex(idx);
@@ -869,6 +1148,11 @@ void MainWindow::restoreSession()
 
 void MainWindow::closeEvent(QCloseEvent *e)
 {
+    for (int i = 1; i < m_tabs->count(); ++i)
+        if (!confirmClose(i)) {
+            e->ignore();
+            return;
+        }
     if (m_ocrCancelFlag) {
         if (QMessageBox::question(this, tr("OCR running"), tr("OCR is still running. Cancel it and exit?"))
             != QMessageBox::Yes) {
@@ -937,14 +1221,29 @@ void MainWindow::onSaveAs()
     if (!t)
         return;
     const QString src = t->document()->path();
-    const QString dst = QFileDialog::getSaveFileName(this, tr("Save a copy"), src, tr("PDF files (*.pdf)"));
-    if (dst.isEmpty() || QFileInfo(dst) == QFileInfo(src))
+    const QString dst = QFileDialog::getSaveFileName(this, tr("Save As"), src, tr("PDF files (*.pdf)"));
+    if (dst.isEmpty())
         return;
-    QFile::remove(dst);
-    if (!QFile::copy(src, dst))
-        QMessageBox::warning(this, tr("Save As"), tr("Could not write %1").arg(QDir::toNativeSeparators(dst)));
+    if (QFileInfo(dst) == QFileInfo(src)) {
+        onSave();
+        return;
+    }
+    if (!t->document()->canEditComments()) {
+        QFile::remove(dst);
+        if (!QFile::copy(src, dst))
+            QMessageBox::warning(this, tr("Save As"), tr("Could not write %1").arg(QDir::toNativeSeparators(dst)));
+        return;
+    }
+    QString err;
+    QApplication::setOverrideCursor(Qt::WaitCursor);
+    const bool ok = t->document()->save(dst, false, &err); // full rewrite
+    QApplication::restoreOverrideCursor();
+    if (!ok)
+        QMessageBox::warning(this, tr("Save As"), tr("Could not write %1\n%2").arg(QDir::toNativeSeparators(dst), err));
     else
-        statusBar()->showMessage(tr("Saved a copy to %1").arg(QDir::toNativeSeparators(dst)), 6000);
+        statusBar()->showMessage(tr("Saved as %1").arg(QDir::toNativeSeparators(dst)), 6000);
+    updateTabTitle(t);
+    addRecent(t->document()->path());
 }
 
 void MainWindow::onPrint()
@@ -1030,6 +1329,8 @@ void MainWindow::onTabChanged(int)
     m_thumbs->setDocument(doc);
     m_layers->setDocument(doc);
     m_attachments->setDocument(doc);
+    m_format->setView(t ? t->view() : nullptr);
+    m_comments->setView(t ? t->view() : nullptr);
     m_search->setCurrentDocumentPath(doc ? doc->path() : QString());
     QStringList open;
     for (int i = 1; i < m_tabs->count(); ++i)
@@ -1045,6 +1346,11 @@ void MainWindow::onTabChanged(int)
         case PageView::SnapshotTool: aSnapshot->setChecked(true); break;
         case PageView::MarqueeZoomTool: aMarquee->setChecked(true); break;
         case PageView::LoupeTool: aLoupe->setChecked(true); break;
+        case PageView::CommentTool:
+            for (auto it = m_commentActs.cbegin(); it != m_commentActs.cend(); ++it)
+                if (it.value() == v->commentKind())
+                    it.key()->setChecked(true);
+            break;
         }
         switch (v->layoutMode()) {
         case PageView::SinglePage: aSingle->setChecked(true); break;
@@ -1054,8 +1360,7 @@ void MainWindow::onTabChanged(int)
         }
         onZoomChanged(v->zoom());
         onPageChanged(v->currentPage());
-        m_titleLabel->setText(QFileInfo(doc->path()).fileName());
-        setWindowTitle(QStringLiteral("%1 - PDF ERA").arg(QFileInfo(doc->path()).fileName()));
+        updateTabTitle(t);
         v->setFocus();
     } else {
         m_titleLabel->setText(QStringLiteral("PDF ERA"));
@@ -1070,6 +1375,8 @@ void MainWindow::onTabClose(int index)
 {
     if (index <= 0)
         return;
+    if (!confirmClose(index))
+        return;
     QWidget *w = m_tabs->widget(index);
     m_tabs->removeTab(index);
     w->deleteLater();
@@ -1083,6 +1390,19 @@ void MainWindow::updateActions()
                         aFirst, aPrev, aNext, aLast, aGoTo, aCopy, aSelectAll })
         a->setEnabled(has);
     aOcr->setEnabled(has && !m_ocrCancelFlag);
+    DocTab *ct = currentTab();
+    const bool editable = ct && ct->document()->canEditComments();
+    for (auto it = m_commentActs.cbegin(); it != m_commentActs.cend(); ++it)
+        it.key()->setEnabled(editable);
+    const bool sel = editable && !ct->view()->selectedAnnots().isEmpty();
+    aSave->setEnabled(editable && ct->document()->isModified());
+    aUndo->setEnabled(editable && ct->document()->canUndo());
+    aRedo->setEnabled(editable && ct->document()->canRedo());
+    aDeleteComment->setEnabled(sel);
+    aGroup->setEnabled(sel && ct->view()->selectedAnnots().size() > 1);
+    aUngroup->setEnabled(sel);
+    aSummarize->setEnabled(editable);
+    aPaneComments->setEnabled(has);
     m_pageEdit->setEnabled(has);
     m_zoomCombo->setEnabled(has);
     m_zoomSlider->setEnabled(has);

@@ -11,6 +11,7 @@
 #include <QTimer>
 #include <QPointer>
 #include <QElapsedTimer>
+#include <QPlainTextEdit>
 
 namespace era {
 
@@ -18,7 +19,7 @@ class PageView : public QAbstractScrollArea {
     Q_OBJECT
 public:
     enum Layout { SinglePage, Continuous, Facing, ContinuousFacing };
-    enum Tool { HandTool, SelectTextTool, SnapshotTool, MarqueeZoomTool, LoupeTool };
+    enum Tool { HandTool, SelectTextTool, SnapshotTool, MarqueeZoomTool, LoupeTool, CommentTool };
     enum FitMode { FitNone, FitPage, FitWidth };
     Q_ENUM(Layout)
     Q_ENUM(Tool)
@@ -69,7 +70,35 @@ public:
     // Render a page region at a given scale synchronously (used by snapshot).
     QImage renderRegion(int page, const QRectF &pageRect, double scale);
 
+    // --- Comments ---
+    void setCommentTool(AnnotKind k);                 // switches to CommentTool with this kind
+    AnnotKind commentKind() const { return m_tool == CommentTool ? m_commentKind : AnnotKind::None; }
+    void setKeepTool(bool keep) { m_keepTool = keep; }
+    bool keepTool() const { return m_keepTool; }
+    void setStampName(const QString &n) { m_stampName = n; }
+    QString stampName() const { return m_stampName; }
+    static AnnotStyle defaultStyle(AnnotKind k);      // from settings (Set as default) or built-in
+    static void setDefaultStyle(AnnotKind k, const AnnotStyle &s);
+    int annotPage() const { return m_annPage; }
+    QVector<int> selectedAnnots() const { return m_annSel; }
+    QVector<AnnotInfo> selectedAnnotInfos();
+    void selectAnnots(int page, const QVector<int> &objs, bool reveal = false);
+    void clearAnnotSelection();
+    void deleteSelectedAnnots();
+    void copySelectedAnnots();
+    void pasteAnnots();
+    void duplicateSelectedAnnots();
+    void groupSelectedAnnots(bool group);
+    void lockSelectedAnnots(bool lock);
+    void editAnnotText(int page, int obj);
+    void selectAllAnnotsOnPage();
+    void cancelCommentDrawing();
+    QPointF pageToViewport(int page, QPointF p) const { return pageToViewportTransform(page).map(p); }
+
 signals:
+    void annotSelectionChanged();
+    void commentToolDone();          // a one-shot comment tool went back to the Hand tool
+    void annotContextMenu(QPoint globalPos);
     void currentPageChanged(int page);
     void zoomChanged(double zoom);
     void viewChanged();
@@ -89,12 +118,50 @@ protected:
     void keyReleaseEvent(QKeyEvent *) override;
     void leaveEvent(QEvent *) override;
     bool viewportEvent(QEvent *) override;
+    bool eventFilter(QObject *o, QEvent *e) override;
 
 private slots:
     void onRendered(int viewId, quint64 key, int revision, const QImage &img);
     void onDocRenderingChanged();
 
 private:
+    // comments (PageViewAnnot.cpp)
+    bool annotMousePress(QMouseEvent *e);
+    bool annotMouseMove(QMouseEvent *e);
+    bool annotMouseRelease(QMouseEvent *e);
+    bool annotDoubleClick(QMouseEvent *e);
+    bool annotKeyPress(QKeyEvent *e);
+    void paintAnnotOverlay(QPainter &p, int page, const QTransform &t);
+    const QVector<AnnotInfo> &pageAnnots(int page);
+    int hitAnnot(int page, QPointF pp) ;
+    int hitHandle(QPointF vp) const;
+    QVector<QPointF> handlePoints(const AnnotInfo &a) const;   // page space
+    AnnotInfo annotById(int page, int obj);
+    QVector<int> withGroup(int page, const QVector<int> &objs);
+    void finishDrawing(bool closeShape = false);
+    void commitTextEdit();
+    QPointF snapPoint(QPointF from, QPointF to, Qt::KeyboardModifiers m) const;
+    void onAnnotationsChanged(int page);
+    AnnotKind m_commentKind = AnnotKind::None;
+    bool m_keepTool = false;
+    QString m_stampName = QStringLiteral("Approved");
+    QHash<int, QVector<AnnotInfo>> m_annotCache;
+    int m_annPage = -1;
+    QVector<int> m_annSel;
+    enum AnnDrag { AdNone, AdDraw, AdPoly, AdMove, AdHandle, AdMarkup };
+    AnnDrag m_ad = AdNone;
+    int m_drawPage = -1;
+    QVector<QPointF> m_drawPts;   // page space
+    QPointF m_hoverPt;            // page space, rubber segment of polylines
+    QPointF m_movePress;          // page space
+    QPointF m_moveDelta;
+    int m_handle = -1;            // 0..7 box handles, 100+i vertex i
+    AnnotInfo m_editGeom;
+    bool m_dragMoved = false;
+    QPointer<QPlainTextEdit> m_textEdit;
+    int m_textPage = -1, m_textObj = 0;
+    QVector<AnnotInfo> m_annotClipboard;
+    int m_clipPage = -1;
     struct TileKey {
         int page, scaleKey, rot, tx, ty, rev;
         bool operator==(const TileKey &o) const

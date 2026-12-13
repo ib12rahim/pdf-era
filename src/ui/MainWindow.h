@@ -33,6 +33,8 @@ class ThumbnailsPane;
 class LayersPane;
 class AttachmentsPane;
 class SearchPane;
+class FormatPane;
+class CommentsPane;
 
 class MainWindow : public QMainWindow {
     Q_OBJECT
@@ -53,6 +55,7 @@ protected:
 
 private slots:
     void onOpen();
+    void onSave();
     void onSaveAs();
     void onPrint();
     void onProperties();
@@ -83,6 +86,10 @@ private:
     QStringList recentFiles() const;
     void startOcrJob(const QString &input, const OcrOptions &o, bool newFile, int reopenPage);
     void applyTheme(bool dark);
+    bool confirmClose(int tabIndex);   // asks to save unsaved comments; false = cancel
+    void updateTabTitle(DocTab *t);
+    void showFormatPane(bool on);
+    void buildCommentActions();
     QAction *act(const QString &text, const QString &icon, const QKeySequence &ks = QKeySequence(),
                  const QString &tip = QString());
 
@@ -100,6 +107,12 @@ private:
     LayersPane *m_layers = nullptr;
     AttachmentsPane *m_attachments = nullptr;
     SearchPane *m_search = nullptr;
+    FormatPane *m_format = nullptr;
+    CommentsPane *m_comments = nullptr;
+    QHash<QAction *, AnnotKind> m_commentActs;
+    QAction *aSave = nullptr, *aUndo = nullptr, *aRedo = nullptr, *aKeepTool = nullptr, *aPaneComments = nullptr,
+            *aPaneFormat = nullptr, *aSummarize = nullptr, *aDeleteComment = nullptr, *aGroup = nullptr,
+            *aUngroup = nullptr, *aStamp = nullptr, *aCopyComments = nullptr, *aPasteComments = nullptr;
     QLineEdit *m_topSearch = nullptr;
     QLabel *m_titleLabel = nullptr;
 

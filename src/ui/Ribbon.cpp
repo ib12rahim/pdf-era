@@ -34,6 +34,8 @@ QToolButton *RibbonPage::addLarge(QAction *a)
     b->setAutoRaise(true);
     if (a->menu())
         b->setPopupMode(QToolButton::InstantPopup);
+    // Never elide a large button's label.
+    b->setMinimumWidth(qMax(48, b->sizeHint().width()));
     m_layout->addWidget(b);
     return b;
 }

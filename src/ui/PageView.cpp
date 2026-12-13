@@ -60,8 +60,14 @@ void PageView::setDocument(const DocPtr &doc)
     m_highlights.clear();
     m_activePolys.clear();
     m_currentPage = 0;
-    if (m_doc)
+    m_annotCache.clear();
+    m_annSel.clear();
+    m_annPage = -1;
+    m_ad = AdNone;
+    if (m_doc) {
         connect(m_doc.get(), &PdfDocument::renderingChanged, this, &PageView::onDocRenderingChanged);
+        connect(m_doc.get(), &PdfDocument::annotationsChanged, this, &PageView::onAnnotationsChanged);
+    }
     bumpGeneration();
     computeFit();
     relayout();
@@ -414,6 +420,13 @@ void PageView::updateCursor()
     case SnapshotTool:
     case MarqueeZoomTool: viewport()->setCursor(Qt::CrossCursor); break;
     case LoupeTool: viewport()->setCursor(Qt::CrossCursor); break;
+    case CommentTool:
+        viewport()->setCursor(m_commentKind == AnnotKind::Highlight || m_commentKind == AnnotKind::Underline
+                                      || m_commentKind == AnnotKind::Squiggly || m_commentKind == AnnotKind::StrikeOut
+                                      || m_commentKind == AnnotKind::ReplaceText
+                                  ? Qt::IBeamCursor
+                                  : Qt::CrossCursor);
+        break;
     }
 }
 
@@ -596,11 +609,14 @@ void PageView::paintEvent(QPaintEvent *)
         p.fillRect(r, Qt::white);
 
         const QImage *preview = m_previews.object(PreviewKey{ page, m_rotation, rev });
+        if (!preview) {
+            requestPreview(page);
+            for (int back = 1; back <= 4 && !preview; ++back)
+                preview = m_previews.object(PreviewKey{ page, m_rotation, rev - back });
+        }
         if (preview) {
             p.setRenderHint(QPainter::SmoothPixmapTransform, true);
             p.drawImage(r, *preview);
-        } else {
-            requestPreview(page);
         }
 
         const int wpx = qCeil(r.width() * dpr);
@@ -621,13 +637,24 @@ void PageView::paintEvent(QPaintEvent *)
                         TileKey k{ page, scaleKey, m_rotation, tx, ty, rev };
                         const QRect area(tx * kTile, ty * kTile, qMin(kTile, wpx - tx * kTile),
                                          qMin(kTile, hpx - ty * kTile));
+                        const QRectF target(r.x() + area.x() / dpr, r.y() + area.y() / dpr, area.width() / dpr,
+                                            area.height() / dpr);
                         if (QImage *img = m_tiles.object(k)) {
-                            const QRectF target(r.x() + area.x() / dpr, r.y() + area.y() / dpr,
-                                                area.width() / dpr, area.height() / dpr);
                             p.drawImage(target, *img);
-                        } else if (!m_pendingTileSet.contains(k)) {
-                            const QPointF c(r.x() + (area.center().x()) / dpr, r.y() + (area.center().y()) / dpr);
-                            wants.push_back({ k, area, QLineF(c, center).length() });
+                        } else {
+                            // Until the new tile arrives, show the previous revision (no flash after an edit).
+                            for (int back = 1; back <= 4; ++back) {
+                                TileKey old = k;
+                                old.rev = rev - back;
+                                if (QImage *img = m_tiles.object(old)) {
+                                    p.drawImage(target, *img);
+                                    break;
+                                }
+                            }
+                            if (!m_pendingTileSet.contains(k)) {
+                                const QPointF c(r.x() + (area.center().x()) / dpr, r.y() + (area.center().y()) / dpr);
+                                wants.push_back({ k, area, QLineF(c, center).length() });
+                            }
                         }
                     }
                 }
@@ -658,6 +685,7 @@ void PageView::paintEvent(QPaintEvent *)
                 p.drawPolygon(t.map(poly));
         }
         p.setRenderHint(QPainter::Antialiasing, false);
+        paintAnnotOverlay(p, page, t);
     }
 
     // Request missing tiles, nearest to the centre first.
@@ -751,8 +779,10 @@ void PageView::onRendered(int viewId, quint64 key, int revision, const QImage &i
 
 void PageView::onDocRenderingChanged()
 {
-    m_tiles.clear();
-    m_previews.clear();
+    // Old tiles stay in the cache (their revision no longer matches) so painting can show them until
+    // the new ones arrive.
+    m_pendingTiles.clear();
+    m_pendingTileSet.clear();
     m_pendingPreviews.clear();
     m_pendingPreviewSet.clear();
     bumpGeneration();
@@ -820,6 +850,8 @@ void PageView::mousePressEvent(QMouseEvent *e)
     setFocus();
     m_pressPos = e->pos();
     m_lastMouse = e->pos();
+    if (e->button() != Qt::MiddleButton && !m_spaceDown && annotMousePress(e))
+        return;
     const bool pan = e->button() == Qt::MiddleButton || (e->button() == Qt::LeftButton && (m_tool == HandTool || m_spaceDown));
     if (pan) {
         m_panning = true;
@@ -860,6 +892,8 @@ void PageView::mouseMoveEvent(QMouseEvent *e)
         verticalScrollBar()->setValue(verticalScrollBar()->value() - delta.y());
         return;
     }
+    if (annotMouseMove(e))
+        return;
     if (m_tool == LoupeTool) {
         updateLoupe(e->position());
         return;
@@ -895,6 +929,8 @@ void PageView::mouseReleaseEvent(QMouseEvent *e)
         updateCursor();
         return;
     }
+    if (annotMouseRelease(e))
+        return;
     if (!m_dragging)
         return;
     m_dragging = false;
@@ -934,6 +970,8 @@ void PageView::mouseReleaseEvent(QMouseEvent *e)
 
 void PageView::mouseDoubleClickEvent(QMouseEvent *e)
 {
+    if (e->button() == Qt::LeftButton && annotDoubleClick(e))
+        return;
     if (m_tool == SelectTextTool && e->button() == Qt::LeftButton && m_selPage >= 0) {
         // Select the line under the cursor.
         int page;
@@ -951,6 +989,8 @@ void PageView::mouseDoubleClickEvent(QMouseEvent *e)
 
 void PageView::keyPressEvent(QKeyEvent *e)
 {
+    if (annotKeyPress(e))
+        return;
     if (e->matches(QKeySequence::Copy)) {
         copySelection();
         return;

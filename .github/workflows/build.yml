@@ -190,7 +190,7 @@ jobs:
           Start-Transcript -Path logs/smoke.log -Force | Out-Null
           $cli = "dist/PDF-ERA/era-cli.exe"
           $ErrorActionPreference = 'Continue'
-          function Check($ok, $msg) { if (-not $ok) { Write-Host "SMOKE FAIL: $msg"; $script:failed = $true } else { Write-Host "SMOKE OK: $msg" } }
+          function Check($ok, $msg) { if (-not $ok) { Write-Host "SMOKE FAIL: $msg"; Write-Host "::error title=smoke::$msg"; $script:failed = $true } else { Write-Host "SMOKE OK: $msg" } }
           $failed = $false
           $o = & $cli info tests/data/sample.pdf 2>&1 | Out-String; Write-Host $o
           Check ($LASTEXITCODE -eq 0 -and $o -match 'pages 4') "info (exit $LASTEXITCODE)"
@@ -206,6 +206,15 @@ jobs:
           Check ($LASTEXITCODE -eq 0) "ocr (exit $LASTEXITCODE)"
           $o = & $cli search dist/scan_OCR.pdf "200-HV-01??" 2>&1 | Out-String; Write-Host $o
           Check ($o -match 'TOTAL [1-9]') "OCR text searchable"
+          $o = & $cli annot-selftest tests/data/sample.pdf dist/annot_test.pdf 2>&1 | Out-String; Write-Host $o
+          $bad = ($o -split "`n" | Where-Object { $_ -match '^FAIL' }) -join '; '
+          Check ($LASTEXITCODE -eq 0 -and $o -match 'FAILS 0') "comment self-test $bad"
+          $env:QT_QPA_PLATFORM = 'offscreen'
+          New-Item -ItemType Directory -Force dist/gui | Out-Null
+          $o = & build/Release/era-guitest.exe tests/data/sample.pdf dist/gui 2>&1 | Out-String; Write-Host $o
+          $bad = ($o -split "`n" | Where-Object { $_ -match '^FAIL' }) -join '; '
+          Check ($LASTEXITCODE -eq 0 -and $o -match 'FAILS 0') "GUI comment tools self-test (exit $LASTEXITCODE) $bad"
+          Remove-Item Env:QT_QPA_PLATFORM
           $o = & $cli search dist/scan_OCR.pdf "PIT-603" 2>&1 | Out-String; Write-Host $o
           Check ($o -match 'TOTAL [1-9]') "OCR instrument bubble PIT-603"
           $o = & $cli search dist/scan_OCR.pdf "P-2000??" 2>&1 | Out-String; Write-Host $o
@@ -221,6 +230,8 @@ jobs:
           path: |
             dist/symbols
             dist/render-p1.png
+            dist/gui
+            dist/annot_test.pdf
             dist/scan_OCR.pdf
             dist/ui-screenshot.png
             logs

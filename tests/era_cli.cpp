@@ -159,6 +159,156 @@ int main(int argc, char **argv)
         out << "TOTAL " << total << " elapsed_ms " << t.elapsed() << "\n";
         return 0;
     }
+
+    // annots <file> [page]: list visible comments.
+    if (cmd == QLatin1String("annots")) {
+        QString err;
+        DocPtr d = PdfDocument::open(a[2], &err);
+        if (!d) {
+            printf("ERROR %s\n", qPrintable(err));
+            return 2;
+        }
+        const int from = a.size() > 3 ? a[3].toInt() - 1 : 0;
+        const int to = a.size() > 3 ? from : d->pageCount() - 1;
+        int total = 0;
+        for (int p = from; p <= to; ++p)
+            for (const AnnotInfo &x : d->annotations(p)) {
+                ++total;
+                printf("p%d obj%d %s [%s] rect %.1f,%.1f,%.1f,%.1f pts %d color %s op %.2f w %.1f author '%s' text '%s'%s%s\n",
+                       p + 1, x.obj, qPrintable(x.subtype), qPrintable(annotKindName(x.kind)), x.rect.left(), x.rect.top(),
+                       x.rect.right(), x.rect.bottom(), int(x.points.size()), qPrintable(x.style.color.name()), x.style.opacity,
+                       x.style.width, qPrintable(x.author), qPrintable(x.contents.left(40)),
+                       x.groupChild ? qPrintable(QStringLiteral(" group->%1").arg(x.inReplyTo)) : "",
+                       x.reply ? " reply" : "");
+            }
+        printf("TOTAL %d\n", total);
+        return 0;
+    }
+
+    // annot-selftest <in> <out>: create every comment kind on page 1, edit, undo/redo, group, save, reopen.
+    if (cmd == QLatin1String("annot-selftest") && a.size() >= 4) {
+        QFile::remove(a[3]);
+        QFile::copy(a[2], a[3]);
+        QFile(a[3]).setPermissions(QFile::ReadOwner | QFile::WriteOwner);
+        QString err;
+        DocPtr d = PdfDocument::open(a[3], &err);
+        if (!d) {
+            printf("ERROR %s\n", qPrintable(err));
+            return 2;
+        }
+        d->setAuthor(QStringLiteral("PDF ERA test"));
+        int fails = 0;
+        auto check = [&](bool ok, const char *what) {
+            printf("%s %s\n", ok ? "PASS" : "FAIL", what);
+            if (!ok)
+                ++fails;
+        };
+        const int before = d->annotations(0).size();
+        QVector<int> made;
+        auto add = [&](AnnotKind k, QRectF r, QVector<QPointF> pts = {}, QVector<QPolygonF> quads = {}) {
+            AnnotInfo i;
+            i.page = 0;
+            i.kind = k;
+            i.rect = r;
+            i.points = pts;
+            i.quads = quads;
+            i.style.color = QColor(0, 102, 255);
+            i.style.opacity = 0.72;
+            i.style.width = 5;
+            if (k == AnnotKind::Pencil)
+                i.ink = { { QPointF(100, 700), QPointF(120, 720), QPointF(150, 705) } };
+            if (k == AnnotKind::TextBox || k == AnnotKind::Typewriter || k == AnnotKind::Callout) {
+                i.contents = QStringLiteral("Hold point: hydrotest witness");
+                i.style.color = QColor(255, 0, 0);
+                i.style.width = 1;
+                i.style.opacity = 1;
+                i.style.fontSize = 12;
+            }
+            if (k == AnnotKind::Note)
+                i.contents = QStringLiteral("Check this valve");
+            const int o = d->createAnnot(i, &err);
+            check(o > 0, qPrintable(QStringLiteral("create %1 %2").arg(annotKindName(k), err)));
+            made << o;
+            return o;
+        };
+        add(AnnotKind::Note, QRectF(50, 50, 20, 20));
+        add(AnnotKind::Line, QRectF(), { QPointF(100, 100), QPointF(300, 100) });
+        const int arrow = add(AnnotKind::Arrow, QRectF(), { QPointF(100, 130), QPointF(300, 160) });
+        d->setAnnotStyle(0, { arrow }, [] { AnnotStyle s; s.endEnd = 5; return s; }(), StyleEnds);
+        const int poly = add(AnnotKind::Polyline, QRectF(), { QPointF(100, 200), QPointF(200, 200), QPointF(200, 300), QPointF(350, 300) });
+        add(AnnotKind::Polygon, QRectF(), { QPointF(400, 200), QPointF(500, 200), QPointF(450, 280) });
+        add(AnnotKind::Cloud, QRectF(), { QPointF(550, 200), QPointF(700, 200), QPointF(700, 300), QPointF(550, 300) });
+        const int sq = add(AnnotKind::Rectangle, QRectF(100, 400, 150, 80));
+        add(AnnotKind::Oval, QRectF(300, 400, 150, 80));
+        add(AnnotKind::Pencil, QRectF());
+        add(AnnotKind::TextBox, QRectF(500, 400, 200, 50));
+        add(AnnotKind::Typewriter, QRectF(500, 480, 200, 30));
+        add(AnnotKind::Callout, QRectF(500, 560, 200, 50), { QPointF(420, 640), QPointF(470, 585), QPointF(500, 585) });
+        add(AnnotKind::Highlight, QRectF(), {}, { QPolygonF({ QPointF(100, 800), QPointF(300, 800), QPointF(300, 815), QPointF(100, 815) }) });
+        add(AnnotKind::StrikeOut, QRectF(), {}, { QPolygonF({ QPointF(100, 830), QPointF(300, 830), QPointF(300, 845), QPointF(100, 845) }) });
+        add(AnnotKind::AreaHighlight, QRectF(400, 700, 200, 80));
+        add(AnnotKind::Stamp, QRectF(700, 50, 150, 50));
+        const auto list = d->annotations(0);
+        check(list.size() == before + made.size(), "all comments listed");
+        // Move a polyline and check its vertices moved.
+        d->translateAnnots(0, { poly }, QPointF(10, 20));
+        QPointF v0;
+        for (const auto &x : d->annotations(0))
+            if (x.obj == poly && !x.points.isEmpty())
+                v0 = x.points[0];
+        check(qAbs(v0.x() - 110) < 0.01 && qAbs(v0.y() - 220) < 0.01, "move polyline");
+        check(d->undo(), "undo");
+        for (const auto &x : d->annotations(0))
+            if (x.obj == poly && !x.points.isEmpty())
+                v0 = x.points[0];
+        check(qAbs(v0.x() - 100) < 0.01 && qAbs(v0.y() - 200) < 0.01, "undo restores position");
+        check(d->redo(), "redo");
+        // Style change on the rectangle.
+        AnnotStyle st;
+        st.color = QColor(255, 0, 0);
+        st.opacity = 0.5;
+        st.width = 3;
+        st.dash = 1;
+        d->setAnnotStyle(0, { sq }, st, StyleColor | StyleOpacity | StyleWidth | StyleDash);
+        for (const auto &x : d->annotations(0))
+            if (x.obj == sq)
+                check(x.style.color == QColor(255, 0, 0) && qAbs(x.style.opacity - 0.5) < 0.01 && qAbs(x.style.width - 3) < 0.01
+                          && x.style.dash == 1,
+                      "style change");
+        check(d->groupAnnots(0, { sq, poly }, true), "group");
+        const int dupCount = d->duplicateAnnots(0, { sq }, QPointF(0, 120)).size();
+        check(dupCount == 1, "duplicate");
+        const int rep = d->addReply(0, sq, QStringLiteral("Agreed"));
+        check(rep > 0 && d->replies(0, sq).size() == 1, "reply");
+        check(d->isModified(), "modified flag");
+        QElapsedTimer st2;
+        st2.start();
+        const qint64 sizeBefore = QFileInfo(a[3]).size();
+        check(d->save(QString(), true, &err), qPrintable(QStringLiteral("incremental save %1").arg(err)));
+        printf("save_ms %lld grew_bytes %lld\n", st2.elapsed(), QFileInfo(a[3]).size() - sizeBefore);
+        check(!d->isModified(), "clean after save");
+        // Reopen from disk and compare.
+        DocPtr d2 = PdfDocument::open(a[3], &err);
+        const auto again = d2 ? d2->annotations(0) : QVector<AnnotInfo>();
+        check(again.size() == before + made.size() + 1, "reopened count");
+        bool grouped = false;
+        for (const auto &x : again)
+            if (x.obj == poly)
+                grouped = x.groupChild && x.inReplyTo == sq;
+        check(grouped, "group survives save");
+        // Delete after save (document was reopened) and save again.
+        check(d->deleteAnnots(0, { sq }), "delete");
+        check(d->save(QString(), true, &err), "second incremental save");
+        DocPtr d3 = PdfDocument::open(a[3], &err);
+        bool gone = true;
+        for (const auto &x : d3->annotations(0, true))
+            if (x.obj == sq || x.obj == poly || x.obj == rep)
+                gone = false;
+        check(gone, "delete takes group members and replies");
+        printf("FAILS %d\n", fails);
+        return fails ? 1 : 0;
+    }
+
     if (cmd == QLatin1String("hastext")) {
         QString err;
         DocPtr d = PdfDocument::open(a[2], &err);

@@ -2,6 +2,7 @@
 #pragma once
 
 #include "MuCore.h"
+#include "Annotations.h"
 
 #include <QObject>
 #include <QSizeF>
@@ -115,12 +116,44 @@ public:
 
     void clearCaches();
 
+    // --- Comments (annotations). UI thread. Every change is one undo step. ---
+    bool canEditComments() const { return m_isPdf; }
+    void setAuthor(const QString &a) { m_author = a; }
+    QString author() const { return m_author; }
+    QVector<AnnotInfo> annotations(int page, bool includeHidden = false);
+    int createAnnot(const AnnotInfo &a, QString *error = nullptr); // returns the new object number, 0 on failure
+    bool setAnnotGeometry(const AnnotInfo &a);                       // rect / points / ink / quads of a.obj
+    bool setAnnotStyle(int page, const QVector<int> &objs, const AnnotStyle &s, int fields);
+    bool setAnnotText(int page, int obj, const QString &contents, const QString &author = QString(),
+                      const QString &subject = QString(), const QString &status = QString());
+    bool translateAnnots(int page, const QVector<int> &objs, QPointF delta);
+    bool deleteAnnots(int page, const QVector<int> &objs);
+    QVector<int> duplicateAnnots(int page, const QVector<int> &objs, QPointF offset, int targetPage = -1);
+    bool groupAnnots(int page, const QVector<int> &objs, bool group);
+    bool setAnnotLocked(int page, const QVector<int> &objs, bool locked);
+    int addReply(int page, int parentObj, const QString &text);
+    QVector<AnnotInfo> replies(int page, int parentObj);
+    bool canUndo();
+    bool canRedo();
+    bool undo();
+    bool redo();
+    bool isModified();
+    // Saves to target (empty = this file). Incremental appends only the changes.
+    bool save(const QString &target, bool incremental, QString *error);
+
 signals:
     void renderingChanged();
+    void annotationsChanged(int page); // -1: any page
+    void saved();
 
 private:
     PdfDocument() = default;
     void loadStructure(fz_context *ctx);
+    template <typename F> bool editPage(int page, const char *opName, F &&fn, QString *error = nullptr);
+    void documentEdited(int page);
+    bool m_journal = false;
+    bool m_modified = false;
+    QString m_author;
 
     QString m_path;
     QString m_title;
