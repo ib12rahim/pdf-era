@@ -206,6 +206,8 @@ jobs:
           Check ($LASTEXITCODE -eq 0) "ocr (exit $LASTEXITCODE)"
           $o = & $cli search dist/scan_OCR.pdf "200-HV-01??" 2>&1 | Out-String; Write-Host $o
           Check ($o -match 'TOTAL [1-9]') "OCR text searchable"
+          $o = & $cli search dist/scan_OCR.pdf "PIT-603" 2>&1 | Out-String; Write-Host $o
+          Check ($o -match 'TOTAL [1-9]') "OCR instrument bubble PIT-603"
           $o = & $cli search dist/scan_OCR.pdf "P-2000??" 2>&1 | Out-String; Write-Host $o
           Check ($o -match 'TOTAL [1-9]') "OCR vertical text searchable"
           Stop-Transcript | Out-Null

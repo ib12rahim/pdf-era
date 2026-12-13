@@ -62,6 +62,14 @@ for r in range(6):
         d.polygon([(x, y - 18), (x, y + 18), (x + 40, y)], fill=0)
         d.polygon([(x + 80, y - 18), (x + 80, y + 18), (x + 40, y)], fill=0)
         d.text((x - 40, y + 30), tag, font=font, fill=0)
+    # instrument bubble on the first four rows: 200 / PIT / 60x stacked in a circle with a leader line
+    if r < 4:
+        cx, cy, rad = 250 + 330, y + 165, 55
+        d.ellipse((cx - rad, cy - rad, cx + rad, cy + rad), outline=0, width=3)
+        d.line((cx, cy - rad, cx, y), fill=0, width=3)
+        for k, row in enumerate(("200", "PIT", f"60{r+1}")):
+            tw = d.textlength(row, font=font)
+            d.text((cx - tw / 2, cy - 46 + k * 30), row, font=font, fill=0)
     # vertical line number
     lbl = Image.new("L", (300, 40), 255)
     ImageDraw.Draw(lbl).text((4, 2), f"2\"-P-2000{r:02d}-DQ3", font=font, fill=0)

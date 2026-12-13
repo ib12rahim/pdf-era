@@ -10,8 +10,10 @@
 #include <QtMath>
 #include <QRegularExpression>
 #include <QImage>
+#include <QSet>
 #include <QPainter>
 #include <cmath>
+#include <climits>
 #include <mutex>
 #include <vector>
 #include <algorithm>
@@ -507,9 +509,262 @@ void findTextLines(const std::vector<uint8_t> &img, int w, int h, int dpi, QVect
     }
 }
 
+
+constexpr double kPi = 3.14159265358979323846;
+
+// ---- Instrument bubbles -------------------------------------------------------------------------
+// Circles are found with a Hough transform on a ~100 dpi copy of the tile (dark pixels vote for the
+// centres of circles through them), then each peak is checked at full resolution: a real bubble has a
+// ring on at least 80% of its circumference and a mostly white inside. Text touching the ring, a split
+// line or leader lines do not stop it. Returns the inside of each ring, in tile pixels.
+QVector<QRect> findBubbles(const std::vector<uint8_t> &img, int w, int h, int dpi)
+{
+    QVector<QRect> out;
+    const int f = qMax(1, qRound(dpi / 100.0));
+    const int sw = w / f, sh = h / f;
+    if (sw < 16 || sh < 16)
+        return out;
+    std::vector<uint8_t> small(size_t(sw) * sh);
+    for (int y = 0; y < sh; ++y)
+        for (int x = 0; x < sw; ++x) {
+            uint8_t m = 255;
+            for (int j = 0; j < f; ++j) {
+                const uint8_t *row = img.data() + size_t(y * f + j) * w + size_t(x) * f;
+                for (int i = 0; i < f; ++i)
+                    m = qMin(m, row[i]);
+            }
+            small[size_t(y) * sw + x] = m;
+        }
+    const double pxPerMm = dpi / 25.4 / f;
+    const int rMin = qMax(3, qRound(1.1 * pxPerMm)), rMax = qRound(8.0 * pxPerMm);
+    // Edge direction from a lightly blurred copy: each edge pixel votes along its gradient, both ways.
+    std::vector<float> bl(size_t(sw) * sh, 255.f);
+    for (int y = 1; y < sh - 1; ++y)
+        for (int x = 1; x < sw - 1; ++x) {
+            float acc = 0;
+            for (int j = -1; j <= 1; ++j)
+                for (int i = -1; i <= 1; ++i)
+                    acc += small[size_t(y + j) * sw + x + i] * ((i == 0 ? 2 : 1) * (j == 0 ? 2 : 1));
+            bl[size_t(y) * sw + x] = acc / 16.f;
+        }
+    struct Edge { int x, y; float nx, ny; };
+    std::vector<Edge> edges;
+    for (int y = 2; y < sh - 2; ++y)
+        for (int x = 2; x < sw - 2; ++x) {
+            const auto B = [&](int i, int j) { return bl[size_t(y + j) * sw + x + i]; };
+            const float gx = (B(1, -1) + 2 * B(1, 0) + B(1, 1)) - (B(-1, -1) + 2 * B(-1, 0) + B(-1, 1));
+            const float gy = (B(-1, 1) + 2 * B(0, 1) + B(1, 1)) - (B(-1, -1) + 2 * B(0, -1) + B(1, -1));
+            const float m = std::sqrt(gx * gx + gy * gy);
+            if (m > 160.f)
+                edges.push_back({ x, y, gx / m, gy / m });
+        }
+    if (edges.empty())
+        return out;
+    const auto fullDark = [&](int x, int y) { return x >= 0 && y >= 0 && x < w && y < h && img[size_t(y) * w + x] < 160; };
+    struct Found { double cx, cy, r, score; };
+    const int na = 72;
+    std::vector<double> cosT(na), sinT(na);
+    for (int k = 0; k < na; ++k) {
+        cosT[size_t(k)] = std::cos(2 * kPi * k / na);
+        sinT[size_t(k)] = std::sin(2 * kPi * k / na);
+    }
+    // Ring hits, with one pixel of radial tolerance.
+    const auto hits = [&](double ccx, double ccy, double R) {
+        int hit = 0;
+        for (int k = 0; k < na; ++k) {
+            const double c = cosT[size_t(k)], sn = sinT[size_t(k)];
+            if (fullDark(qRound(ccx + R * c), qRound(ccy + R * sn)) || fullDark(qRound(ccx + (R - 1) * c), qRound(ccy + (R - 1) * sn))
+                || fullDark(qRound(ccx + (R + 1) * c), qRound(ccy + (R + 1) * sn)))
+                ++hit;
+        }
+        return hit;
+    };
+    std::vector<Found> found;
+    std::vector<uint8_t> acc(size_t(sw) * sh);
+    for (int r = rMin; r <= rMax; ++r) {
+        std::fill(acc.begin(), acc.end(), uint8_t(0));
+        for (const Edge &e : edges)
+            for (int sgn = -1; sgn <= 1; sgn += 2) {
+                const int x = qRound(e.x + sgn * r * e.nx), y = qRound(e.y + sgn * r * e.ny);
+                if (x < 1 || y < 1 || x >= sw - 1 || y >= sh - 1)
+                    continue;
+                uint8_t &a = acc[size_t(y) * sw + x];
+                if (a < 255)
+                    ++a;
+            }
+        // Votes summed over 3x3 (the centre is only known to a pixel at this scale).
+        const int T = qMin(2000, int(0.6 * 2 * kPi * r));
+        for (int y = 2; y < sh - 2; ++y)
+            for (int x = 2; x < sw - 2; ++x) {
+                if (!acc[size_t(y) * sw + x])
+                    continue;
+                int v = 0;
+                for (int j = -1; j <= 1; ++j)
+                    for (int i = -1; i <= 1; ++i)
+                        v += acc[size_t(y + j) * sw + x + i];
+                if (v < T)
+                    continue;
+                bool peak = true;
+                for (int j = -1; j <= 1 && peak; ++j)
+                    for (int i = -1; i <= 1; ++i) {
+                        if (!i && !j)
+                            continue;
+                        int u = 0;
+                        for (int jj = -1; jj <= 1; ++jj)
+                            for (int ii = -1; ii <= 1; ++ii)
+                                u += acc[size_t(qBound(0, y + j + jj, sh - 1)) * sw + qBound(0, x + i + ii, sw - 1)];
+                        if (u > v || (u == v && (j < 0 || (j == 0 && i < 0)))) {
+                            peak = false;
+                            break;
+                        }
+                    }
+                if (!peak)
+                    continue;
+                // Verify at full resolution, refining centre and radius (the ring may be only 1-2 px thick).
+                double bestR = 0, bestHit = 0, bx = 0, by = 0;
+                const double cx0 = (x + 0.5) * f, cy0 = (y + 0.5) * f;
+                // Several centres fit a ring a few pixels thick equally well: take the mean of all best fits.
+                double sx = 0, sy = 0, sr = 0;
+                int ns = 0;
+                for (int j = -f; j <= f; ++j)
+                    for (int i = -f; i <= f; ++i)
+                        for (double R = (r - 1.0) * f; R <= (r + 1.0) * f; R += 1.0) {
+                            const int hit = hits(cx0 + i, cy0 + j, R);
+                            if (hit > bestHit) {
+                                bestHit = hit;
+                                sx = sy = sr = 0;
+                                ns = 0;
+                            }
+                            if (hit == bestHit) {
+                                sx += cx0 + i;
+                                sy += cy0 + j;
+                                sr += R;
+                                ++ns;
+                            }
+                        }
+                if (ns) {
+                    bx = sx / ns;
+                    by = sy / ns;
+                    bestR = sr / ns;
+                }
+#ifdef ERA_OCR_DEBUG_BUILD
+                if (qEnvironmentVariableIsSet("ERA_OCR_DEBUG2"))
+                    qWarning("peak r=%d at %.0f,%.0f votes=%d/%d hit=%.2f", r, bx, by, v, T, bestHit / na);
+#endif
+                if (bestHit < 0.85 * na)
+                    continue;
+                // Ring contrast: dark on the ring, white just outside and just inside it.
+                int contrast = 0, thick = 0, nt = 0;
+                double inner = 0;
+                for (int k = 0; k < na; ++k) {
+                    const double c = cosT[size_t(k)], sn = sinT[size_t(k)];
+                    double Rd = bestR;
+                    if (!fullDark(qRound(bx + Rd * c), qRound(by + Rd * sn))) {
+                        if (fullDark(qRound(bx + (Rd - 1) * c), qRound(by + (Rd - 1) * sn)))
+                            Rd -= 1;
+                        else if (fullDark(qRound(bx + (Rd + 1) * c), qRound(by + (Rd + 1) * sn)))
+                            Rd += 1;
+                        else
+                            continue;
+                    }
+                    double ro = Rd, ri = Rd;
+                    while (ro < 1.3 * bestR && fullDark(qRound(bx + ro * c), qRound(by + ro * sn)))
+                        ro += 0.5;
+                    while (ri > 0.6 * bestR && fullDark(qRound(bx + ri * c), qRound(by + ri * sn)))
+                        ri -= 0.5;
+                    if (ro - ri <= 0.15 * bestR + 2) {
+                        ++contrast;
+                        thick += int(ro - ri);
+                        inner += ri;
+                        ++nt;
+                    }
+                }
+                if (contrast < 0.5 * na)
+                    continue;
+                const double rin = inner / nt;
+                // Mostly white inside (rejects filled dots and dense hatching).
+                int dk = 0, tot = 0;
+                for (int j = -int(rin * 0.7); j <= int(rin * 0.7); j += 2)
+                    for (int i = -int(rin * 0.7); i <= int(rin * 0.7); i += 2) {
+                        ++tot;
+                        dk += fullDark(qRound(bx + i), qRound(by + j)) ? 1 : 0;
+                    }
+                if (tot == 0 || dk > 0.4 * tot)
+                    continue;
+                found.push_back({ bx, by, rin, bestHit / na + double(contrast) / na });
+            }
+    }
+    // One circle per centre: keep the best score among near-duplicates (nested circles stay apart).
+    std::sort(found.begin(), found.end(), [](const Found &a, const Found &b) { return a.score > b.score; });
+    std::vector<Found> kept;
+    for (const Found &c : found) {
+        bool dup = false;
+        for (const Found &k : kept)
+            if (std::hypot(c.cx - k.cx, c.cy - k.cy) < 0.35 * k.r && std::abs(c.r - k.r) < 0.25 * k.r) {
+                dup = true;
+                break;
+            }
+        if (!dup)
+            kept.push_back(c);
+    }
+    for (const Found &c : kept)
+        out.push_back(QRect(qRound(c.cx + 0.5 - c.r), qRound(c.cy + 0.5 - c.r), qRound(2 * c.r), qRound(2 * c.r)));
+    return out;
+}
+
+// Instrument bubble rows: number / letters / number. Fix look-alikes by the row's role.
+QStringList fixBubbleRows(QStringList rows)
+{
+    auto toDigits = [](QString x) {
+        for (QChar &c : x) {
+            switch (c.unicode()) {
+            case 'O': case 'D': case 'Q': case 'U': c = QLatin1Char('0'); break;
+            case 'I': case 'L': case 'T': case '|': c = QLatin1Char('1'); break;
+            case 'S': c = QLatin1Char('5'); break;
+            case 'B': c = QLatin1Char('8'); break;
+            case 'Z': c = QLatin1Char('2'); break;
+            case 'G': c = QLatin1Char('6'); break;
+            default: break;
+            }
+        }
+        return x;
+    };
+    auto toLetters = [](QString x) {
+        for (QChar &c : x) {
+            switch (c.unicode()) {
+            case '0': c = QLatin1Char('O'); break;
+            case '1': case '|': c = QLatin1Char('I'); break;
+            case '5': c = QLatin1Char('S'); break;
+            case '8': c = QLatin1Char('B'); break;
+            case '2': c = QLatin1Char('Z'); break;
+            case '6': c = QLatin1Char('G'); break;
+            default: break;
+            }
+        }
+        return x;
+    };
+    // A loop number may end in a letter suffix (0014A): keep the last character if it is a letter.
+    auto loopDigits = [&](const QString &x) {
+        if (x.size() >= 3 && x.back().isLetter() && !QStringLiteral("OIDQSBZGLT").contains(x.back()))
+            return toDigits(x.left(x.size() - 1)) + x.back();
+        return toDigits(x);
+    };
+    if (rows.size() == 3) {
+        rows[0] = toDigits(rows[0]);
+        rows[1] = toLetters(rows[1]);
+        rows[2] = loopDigits(rows[2]);
+    } else if (rows.size() == 2) {
+        rows[0] = toLetters(rows[0]);
+        rows[1] = loopDigits(rows[1]);
+    }
+    return rows;
+}
+
 double polyArea(const QRectF &r) { return qMax(0.0, r.width()) * qMax(0.0, r.height()); }
 
 struct Candidate {
+    bool bubble = false;
+    int group = -1; // words of one bubble, written together
     OcrWord w;
     QRectF box;
     double score;
@@ -592,6 +847,8 @@ static QVector<OcrWord> recognizeWithSession(TessSession &s, fz_context *ctx, fz
     const bool drawing = o.mode == OcrOptions::Drawing;
 
     std::vector<Candidate> cands;
+    QVector<QRectF> bubbleAreas;
+    int bubbleGroup = 0;
     int step = 0;
     for (int ty = 0; ty < ny; ++ty) {
         for (int tx = 0; tx < nx; ++tx) {
@@ -632,6 +889,10 @@ static QVector<OcrWord> recognizeWithSession(TessSession &s, fz_context *ctx, fz
                 rok = false;
             if (!rok)
                 continue;
+            // Instrument bubbles are found before line removal, which would cut their rings where leader lines join.
+            QVector<QRect> bubbles;
+            if (drawing)
+                bubbles = findBubbles(buf, tw, th, dpi);
             if (drawing && o.removeLines)
                 removeLongLines(buf, tw, th, qRound(dpi * 0.30)); // runs longer than 7.6 mm
 
@@ -746,6 +1007,189 @@ static QVector<OcrWord> recognizeWithSession(TessSession &s, fz_context *ctx, fz
                             pct(int(100.0 * (step + double(done) / qMax(1, jobs)) / (nx * ny)));
                     }
                 }
+                // Instrument bubbles: read the inside of each circle on its own, re-rendered large and with the
+                // ring masked off, as stacked rows (area number / function letters / loop number).
+                for (const QRect &bb : bubbles) {
+                    if (cancel && cancel->load())
+                        break;
+                    const QPointF bc(bb.center().x() + 0.5 + x0, bb.center().y() + 0.5 + y0);
+                    if (bc.x() < cx0 || bc.x() >= cx1 || bc.y() < cy0 || bc.y() >= cy1)
+                        continue;
+                    const QRectF pr((bb.x() + x0) / scale + qb.x(), (bb.y() + y0) / scale + qb.y(),
+                                    bb.width() / scale, bb.height() / scale);
+                    bubbleAreas.push_back(pr);
+                    const int D = 300, pad = 24;
+                    const double z = D / pr.width(); // px per point
+                    const int bw = D + 2 * pad, bh = qRound(pr.height() * z) + 2 * pad;
+                    std::vector<uint8_t> bbuf(size_t(bw) * bh, 255);
+                    fz_pixmap *bp = nullptr;
+                    fz_device *bd = nullptr;
+                    fz_var(bp);
+                    fz_var(bd);
+                    bool bok = true;
+                    fz_try(ctx)
+                    {
+                        fz_irect ib = fz_make_irect(0, 0, bw, bh);
+                        bp = fz_new_pixmap_with_bbox_and_data(ctx, fz_device_gray(ctx), ib, nullptr, 0, bbuf.data());
+                        fz_clear_pixmap_with_value(ctx, bp, 255);
+                        bd = fz_new_draw_device(ctx, fz_identity, bp);
+                        fz_matrix m = fz_concat(fz_translate(float(-pr.x() + pad / z), float(-pr.y() + pad / z)),
+                                                fz_scale(float(z), float(z)));
+                        fz_run_display_list(ctx, list, bd, m, fz_rect_from_irect(ib), nullptr);
+                        fz_close_device(ctx, bd);
+                    }
+                    fz_always(ctx)
+                    {
+                        fz_drop_device(ctx, bd);
+                        fz_drop_pixmap(ctx, bp);
+                    }
+                    fz_catch(ctx)
+                        bok = false;
+                    if (!bok)
+                        continue;
+                    // Mask the ring and everything outside it, and the split line of a split bubble.
+                    const double rcx = bw / 2.0, rcy = bh / 2.0, rr = 0.5 * D * 0.99;
+                    for (int y = 0; y < bh; ++y) {
+                        uint8_t *row = bbuf.data() + size_t(y) * bw;
+                        for (int x = 0; x < bw; ++x) {
+                            const double dx = x + 0.5 - rcx, dy = y + 0.5 - rcy;
+                            if (dx * dx + dy * dy > rr * rr)
+                                row[x] = 255;
+                        }
+                        int x = 0;
+                        while (x < bw) {
+                            if (row[x] >= 160) { ++x; continue; }
+                            int e = x;
+                            while (e < bw && row[e] < 160)
+                                ++e;
+                            if (e - x > D / 2)
+                                std::fill(row + x, row + e, uint8_t(255));
+                            x = e;
+                        }
+                    }
+                    // Left-over pieces of the ring (the centre is only known to a pixel or two): drop dark
+                    // components that are too large for a character or that lie along the rim.
+                    {
+                        std::vector<int> lab(bbuf.size(), -1);
+                        std::vector<int> stack, pix;
+                        for (int y0p = 0; y0p < bh; ++y0p)
+                            for (int x0p = 0; x0p < bw; ++x0p) {
+                                const size_t i0 = size_t(y0p) * bw + x0p;
+                                if (bbuf[i0] >= 160 || lab[i0] >= 0)
+                                    continue;
+                                pix.clear();
+                                stack.assign(1, int(i0));
+                                lab[i0] = 1;
+                                int minx = x0p, maxx = x0p, miny = y0p, maxy = y0p, outer = 0;
+                                while (!stack.empty()) {
+                                    const int i = stack.back();
+                                    stack.pop_back();
+                                    pix.push_back(i);
+                                    const int px = i % bw, py = i / bw;
+                                    minx = qMin(minx, px); maxx = qMax(maxx, px); miny = qMin(miny, py); maxy = qMax(maxy, py);
+                                    const double dx = px + 0.5 - rcx, dy = py + 0.5 - rcy;
+                                    if (dx * dx + dy * dy > 0.78 * 0.78 * rr * rr)
+                                        ++outer;
+                                    for (int j = -1; j <= 1; ++j)
+                                        for (int k = -1; k <= 1; ++k) {
+                                            const int nx = px + k, ny = py + j;
+                                            if (nx < 0 || ny < 0 || nx >= bw || ny >= bh)
+                                                continue;
+                                            const size_t ni = size_t(ny) * bw + nx;
+                                            if (bbuf[ni] < 160 && lab[ni] < 0) {
+                                                lab[ni] = 1;
+                                                stack.push_back(int(ni));
+                                            }
+                                        }
+                                }
+                                const int cw = maxx - minx + 1, ch = maxy - miny + 1;
+                                const bool tooBig = cw > 0.6 * D || ch > 0.45 * D;
+                                const bool rim = outer > 0.8 * pix.size() && (cw > 0.25 * D || ch > 0.25 * D
+                                                                                || pix.size() < 0.002 * D * D);
+                                if (tooBig || rim)
+                                    for (int i : pix)
+                                        bbuf[size_t(i)] = 255;
+                            }
+                    }
+#ifdef ERA_OCR_DEBUG_BUILD
+                    if (qEnvironmentVariableIsSet("ERA_OCR_DEBUG2"))
+                        QImage(bbuf.data(), bw, bh, bw, QImage::Format_Grayscale8)
+                            .save(QStringLiteral("bub_%1_%2.png").arg(qRound(pr.x())).arg(qRound(pr.y())));
+#endif
+                    s.api->SetVariable("tessedit_char_whitelist", "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-|");
+                    s.api->SetPageSegMode(tesseract::PSM_SINGLE_BLOCK);
+                    s.api->SetImage(bbuf.data(), bw, bh, 1, bw);
+                    s.api->SetSourceResolution(qRound(z * 72));
+                    QStringList rows;
+                    QVector<QRectF> rowBoxes;
+                    double confSum = 0;
+                    if (s.api->Recognize(nullptr) == 0) {
+                        std::unique_ptr<tesseract::ResultIterator> it(s.api->GetIterator());
+                        if (it) {
+                            do {
+                                std::unique_ptr<char[]> t(it->GetUTF8Text(tesseract::RIL_TEXTLINE));
+                                if (!t)
+                                    continue;
+                                QString text = QString::fromUtf8(t.get()).simplified().remove(QLatin1Char(' '));
+                                if (alnumCount(text) == 0)
+                                    continue;
+                                int a1, b1, a2, b2;
+                                if (!it->BoundingBox(tesseract::RIL_TEXTLINE, &a1, &b1, &a2, &b2))
+                                    continue;
+                                rows << text;
+                                rowBoxes << QRectF(pr.x() + (a1 - pad) / z, pr.y() + (b1 - pad) / z, (a2 - a1) / z,
+                                                   (b2 - b1) / z);
+                                confSum += it->Confidence(tesseract::RIL_TEXTLINE);
+                            } while (it->Next(tesseract::RIL_TEXTLINE));
+                        }
+                    }
+                    s.api->SetVariable("tessedit_char_whitelist", "");
+#ifdef ERA_OCR_DEBUG_BUILD
+                    if (qEnvironmentVariableIsSet("ERA_OCR_DEBUG"))
+                        qWarning("bubble-raw '%s' at %.1f,%.1f", qPrintable(rows.join(QLatin1Char('/'))), pr.center().x(), pr.center().y());
+#endif
+                    if (rows.size() < 2 || rows.size() > 3)
+                        continue;
+                    rows = fixBubbleRows(rows);
+                    static const QRegularExpression letters(QStringLiteral("^[A-Z]{1,5}$"));
+                    static const QRegularExpression number(QStringLiteral("^\\d{1,6}[A-Z]?$"));
+                    const int li = rows.size() == 3 ? 1 : 0;
+                    if (!letters.match(rows[li]).hasMatch() || !number.match(rows.last()).hasMatch()
+                        || (rows.size() == 3 && !number.match(rows[0]).hasMatch()))
+                        continue;
+                    const double conf = confSum / rows.size();
+                    if (conf < 25)
+                        continue;
+#ifdef ERA_OCR_DEBUG_BUILD
+                    if (qEnvironmentVariableIsSet("ERA_OCR_DEBUG"))
+                        qWarning("bubble conf=%.0f '%s' at %.1f,%.1f d=%.1f", conf, qPrintable(rows.join(QLatin1Char('/'))),
+                                 pr.center().x(), pr.center().y(), pr.width());
+#endif
+                    // Written as one line across the middle of the bubble ("240 PIT 214"), so any PDF viewer
+                    // finds the tag as it is usually typed; PDF ERA also matches PIT-214 and PIT214.
+                    int chars = 0;
+                    for (const QString &t : rows)
+                        chars += t.size() + 1;
+                    const double lx0 = pr.x() + 0.12 * pr.width(), lw = 0.76 * pr.width();
+                    const double ly0 = pr.center().y() - pr.height() / 7, lh = 2 * pr.height() / 7;
+                    double cursor = 0;
+                    ++bubbleGroup;
+                    for (int k = 0; k < rows.size(); ++k) {
+                        const double ww = lw * rows[k].size() / chars;
+                        const QRectF r(lx0 + lw * cursor / chars, ly0, ww, lh);
+                        cursor += rows[k].size() + 1;
+                        Candidate c;
+                        c.w.text = rows[k];
+                        c.w.quad = QPolygonF({ r.topLeft(), r.topRight(), r.bottomRight(), r.bottomLeft() });
+                        c.w.confidence = float(conf);
+                        c.w.rotation = 0;
+                        c.box = r;
+                        c.score = 1e6 - k; // keeps the row order among equal bubbles
+                        c.bubble = true;
+                        c.group = bubbleGroup;
+                        cands.push_back(std::move(c));
+                    }
+                }
                 // Second opinion: Tesseract's own sparse-text layout on the whole tile. Overlaps with the
                 // line readings are resolved below by confidence.
                 if (!(cancel && cancel->load())) {
@@ -772,6 +1216,16 @@ static QVector<OcrWord> recognizeWithSession(TessSession &s, fz_context *ctx, fz
     }
     fz_drop_display_list(ctx, list);
 
+    // Inside an instrument bubble the bubble reading is the only one kept.
+    cands.erase(std::remove_if(cands.begin(), cands.end(), [&](const Candidate &c) {
+                    if (c.bubble)
+                        return false;
+                    const QPointF ctr = c.box.center();
+                    for (const QRectF &b : bubbleAreas)
+                        if (b.contains(ctr))
+                            return true;
+                    return false;
+                }), cands.end());
     // Resolve overlaps between orientations: keep the better-scoring reading.
     std::sort(cands.begin(), cands.end(), [](const Candidate &a, const Candidate &b) { return a.score > b.score; });
     std::vector<const Candidate *> kept;
@@ -806,9 +1260,25 @@ static QVector<OcrWord> recognizeWithSession(TessSession &s, fz_context *ctx, fz
             return ca.x() < cb.x();
         return ca.y() > cb.y();
     });
+    // A bubble's words stay together, in row order, so "240 PIT 214" reads as one phrase in any viewer.
     result.reserve(int(kept.size()));
-    for (const Candidate *k : kept)
-        result.push_back(k->w);
+    QSet<int> emitted;
+    for (const Candidate *k : kept) {
+        if (k->group < 0) {
+            result.push_back(k->w);
+            continue;
+        }
+        if (emitted.contains(k->group))
+            continue;
+        emitted.insert(k->group);
+        std::vector<const Candidate *> g;
+        for (const Candidate *o : kept)
+            if (o->group == k->group)
+                g.push_back(o);
+        std::sort(g.begin(), g.end(), [](const Candidate *a, const Candidate *b) { return a->box.x() < b->box.x(); });
+        for (const Candidate *o : g)
+            result.push_back(o->w);
+    }
     return result;
 }
 
