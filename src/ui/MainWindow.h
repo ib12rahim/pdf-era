@@ -22,6 +22,7 @@ class QProgressBar;
 class QToolButton;
 class QActionGroup;
 class QListWidget;
+class QTabBar;
 
 namespace era {
 
@@ -33,7 +34,8 @@ class ThumbnailsPane;
 class LayersPane;
 class AttachmentsPane;
 class SearchPane;
-class FormatPane;
+class PropertiesPane;
+class FormatControls;
 class CommentsPane;
 
 class MainWindow : public QMainWindow {
@@ -98,6 +100,7 @@ private:
     QWidget *m_startPage = nullptr;
     QListWidget *m_recentList = nullptr;
     QStackedWidget *m_sideStack = nullptr;
+    QTabBar *m_paneTabs = nullptr;
     QWidget *m_sideContainer = nullptr;
     QWidget *m_sideBar = nullptr;
     QVector<QToolButton *> m_sideButtons;
@@ -107,7 +110,9 @@ private:
     LayersPane *m_layers = nullptr;
     AttachmentsPane *m_attachments = nullptr;
     SearchPane *m_search = nullptr;
-    FormatPane *m_format = nullptr;
+    PropertiesPane *m_format = nullptr;
+    FormatControls *m_formatCtl = nullptr;
+    QAction *aFindTop = nullptr, *aSearchTop = nullptr;
     CommentsPane *m_comments = nullptr;
     QHash<QAction *, AnnotKind> m_commentActs;
     QAction *aSave = nullptr, *aUndo = nullptr, *aRedo = nullptr, *aKeepTool = nullptr, *aPaneComments = nullptr,
@@ -124,6 +129,7 @@ private:
     QProgressBar *m_ocrProgress = nullptr;
     QToolButton *m_ocrCancel = nullptr;
     QLabel *m_ocrLabel = nullptr;
+    QLabel *m_msgLabel = nullptr;
 
     // actions
     QAction *aOpen, *aSaveAs, *aPrint, *aProps, *aClose, *aExit;

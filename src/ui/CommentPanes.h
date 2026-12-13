@@ -7,6 +7,7 @@
 #include <QPointer>
 #include <QTimer>
 #include <QWidget>
+#include <QToolButton>
 
 class QComboBox;
 class QDoubleSpinBox;
@@ -42,40 +43,67 @@ private:
     QToolButton *m_none = nullptr;
 };
 
-class FormatPane : public QWidget {
+// Applies a style change to the selected comments, or to the active comment tool's defaults.
+void applyCommentStyle(PageView *v, const AnnotStyle &s, int fields);
+
+// Colour picker button with a drop-down palette.
+class ColorButton : public QToolButton {
     Q_OBJECT
 public:
-    explicit FormatPane(QWidget *parent = nullptr);
+    explicit ColorButton(bool allowNone, const QString &text = QString(), QWidget *parent = nullptr);
+    void setColor(const QColor &c);
+    QColor color() const { return m_color; }
+signals:
+    void picked(const QColor &c);
+private:
+    ColorRow *m_row = nullptr;
+    QColor m_color;
+};
+
+// The controls of the contextual Format ribbon tab, kept in step with the selection / active tool.
+class FormatControls : public QObject {
+    Q_OBJECT
+public:
+    explicit FormatControls(QObject *parent = nullptr);
     void setView(PageView *v);
     void refresh();
+    ColorButton *stroke, *fill;
+    QSpinBox *opacity;
+    QDoubleSpinBox *width;
+    QComboBox *dash, *start, *end;
+    QCheckBox *cloud;
+    QDoubleSpinBox *fontSize;
+signals:
+    void activeChanged(bool active); // a comment is selected or a comment tool is active
+private:
+    void apply(const AnnotStyle &s, int fields);
+    QPointer<PageView> m_view;
+    bool m_loading = false;
+};
+
+// PDF-XChange-style Properties pane: a property grid for the selected comment, the active comment
+// tool, or (with neither) the document.
+class PropertiesPane : public QWidget {
+    Q_OBJECT
+public:
+    explicit PropertiesPane(QWidget *parent = nullptr);
+    void setView(PageView *v);
+    void rebuild();
 signals:
     void closeRequested();
 private:
-    void apply(const AnnotStyle &s, int fields);
+    QTreeWidgetItem *group(const QString &name);
+    QTreeWidgetItem *row(QTreeWidgetItem *g, const QString &name, const QString &value);
+    void rowWidget(QTreeWidgetItem *g, const QString &name, QWidget *w);
+    void edit(const AnnotStyle &s, int fields);
     void applyMeta();
-    void enableFor(AnnotKind k, bool any);
     QPointer<PageView> m_view;
-    bool m_loading = false;
-    AnnotKind m_kind = AnnotKind::None;
+    DocPtr m_doc;
     QLabel *m_title = nullptr;
-    QLabel *m_hint = nullptr;
-    ColorRow *m_color = nullptr;
-    ColorRow *m_fill = nullptr;
-    QSlider *m_opacity = nullptr;
-    QSpinBox *m_opacitySpin = nullptr;
-    QDoubleSpinBox *m_width = nullptr;
-    QComboBox *m_dash = nullptr;
-    QComboBox *m_start = nullptr;
-    QComboBox *m_end = nullptr;
-    QCheckBox *m_cloud = nullptr;
-    QDoubleSpinBox *m_cloudI = nullptr;
-    QDoubleSpinBox *m_fontSize = nullptr;
-    QComboBox *m_align = nullptr;
-    QLineEdit *m_author = nullptr;
-    QLineEdit *m_subject = nullptr;
-    QComboBox *m_status = nullptr;
-    QPlainTextEdit *m_text = nullptr;
-    QPushButton *m_default = nullptr;
+    QTreeWidget *m_grid = nullptr;
+    QTimer m_textTimer;
+    QString m_subject, m_author, m_text, m_status;
+    bool m_editing = false;
 };
 
 class CommentsPane : public QWidget {

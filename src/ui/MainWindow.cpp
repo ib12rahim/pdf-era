@@ -15,6 +15,9 @@
 #include <QApplication>
 #include <QCloseEvent>
 #include <QComboBox>
+#include <QSpinBox>
+#include <QDoubleSpinBox>
+#include <QCheckBox>
 #include <QDesktopServices>
 #include <QDir>
 #include <QDragEnterEvent>
@@ -177,7 +180,7 @@ void MainWindow::buildActions()
     aExit = act(tr("Exit"), QStringLiteral("exit"), QKeySequence(Qt::CTRL | Qt::Key_Q));
 
     aHand = act(tr("Hand"), QStringLiteral("hand"), QKeySequence(Qt::Key_H), tr("Hand tool"));
-    aSelect = act(tr("Select\nText"), QStringLiteral("select"), QKeySequence(Qt::Key_V), tr("Select text"));
+    aSelect = act(tr("Select Text"), QStringLiteral("select"), QKeySequence(Qt::Key_V), tr("Select text"));
     aSnapshot = act(tr("SnapShot"), QStringLiteral("snapshot"), QKeySequence(Qt::Key_G), tr("Copy an area as an image"));
     aMarquee = act(tr("Marquee Zoom"), QStringLiteral("marquee"), QKeySequence(Qt::Key_Z), tr("Drag a box to zoom (click = 2x, Alt+click = 1/2x)"));
     aLoupe = act(tr("Loupe"), QStringLiteral("loupe"), QKeySequence(Qt::Key_L), tr("Magnifier for small text"));
@@ -190,8 +193,8 @@ void MainWindow::buildActions()
 
     aZoomIn = act(tr("Zoom In"), QStringLiteral("zoom-in"), QKeySequence(Qt::CTRL | Qt::Key_Equal));
     aZoomOut = act(tr("Zoom Out"), QStringLiteral("zoom-out"), QKeySequence(Qt::CTRL | Qt::Key_Minus));
-    aFitPage = act(tr("Fit\nPage"), QStringLiteral("fit-page"), QKeySequence(Qt::CTRL | Qt::Key_0));
-    aFitWidth = act(tr("Fit\nWidth"), QStringLiteral("fit-width"), QKeySequence(Qt::CTRL | Qt::Key_2));
+    aFitPage = act(tr("Fit Page"), QStringLiteral("fit-page"), QKeySequence(Qt::CTRL | Qt::Key_0));
+    aFitWidth = act(tr("Fit Width"), QStringLiteral("fit-width"), QKeySequence(Qt::CTRL | Qt::Key_2));
     aActual = act(tr("Actual Size"), QStringLiteral("actual-size"), QKeySequence(Qt::CTRL | Qt::Key_1));
     aRotL = act(tr("Rotate Left"), QStringLiteral("rotate-ccw"), QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_Minus), tr("Rotate view left"));
     aRotR = act(tr("Rotate Right"), QStringLiteral("rotate-cw"), QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_Equal), tr("Rotate view right"));
@@ -208,12 +211,12 @@ void MainWindow::buildActions()
     aContinuous->setChecked(true);
 
     aFind = act(tr("Find"), QStringLiteral("search"), QKeySequence::Find, tr("Find in this document"));
-    aSearch = act(tr("Advanced\nSearch"), QStringLiteral("search-folder"), QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_F),
+    aSearch = act(tr("Advanced Search"), QStringLiteral("search-folder"), QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_F),
                   tr("Search this document, all open documents or a folder"));
-    aFolderSearch = act(tr("Search\nFolder"), QStringLiteral("search-folder"), QKeySequence(), tr("Search every PDF in a folder"));
-    aOcr = act(tr("Recognize\nText (OCR)"), QStringLiteral("ocr"), QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_O),
+    aFolderSearch = act(tr("Search Folder"), QStringLiteral("search-folder"), QKeySequence(), tr("Search every PDF in a folder"));
+    aOcr = act(tr("Recognize Text (OCR)"), QStringLiteral("ocr"), QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_O),
                tr("Make scanned pages searchable"));
-    aBatchOcr = act(tr("Batch OCR\nFolder"), QStringLiteral("ocr-batch"), QKeySequence(), tr("OCR every PDF in a folder"));
+    aBatchOcr = act(tr("Batch OCR Folder"), QStringLiteral("ocr-batch"), QKeySequence(), tr("OCR every PDF in a folder"));
 
     aFirst = act(tr("First Page"), QStringLiteral("first"), QKeySequence(Qt::CTRL | Qt::Key_Home));
     aPrev = act(tr("Previous Page"), QStringLiteral("prev"), QKeySequence(Qt::Key_Left));
@@ -228,10 +231,10 @@ void MainWindow::buildActions()
     aPaneSearch = act(tr("Search Pane"), QStringLiteral("search"));
     aPaneSearch->setCheckable(true);
 
-    aTheme = act(tr("Dark /\nLight"), QStringLiteral("theme"), QKeySequence(), tr("Switch between dark and light theme"));
-    aFullScreen = act(tr("Full\nScreen"), QStringLiteral("new-window"), QKeySequence(Qt::Key_F11));
-    aAbout = act(tr("About\nPDF ERA"), QStringLiteral("info"));
-    aShortcuts = act(tr("Keyboard\nShortcuts"), QStringLiteral("help"), QKeySequence(Qt::Key_F1));
+    aTheme = act(tr("Dark / Light"), QStringLiteral("theme"), QKeySequence(), tr("Switch between dark and light theme"));
+    aFullScreen = act(tr("Full Screen"), QStringLiteral("new-window"), QKeySequence(Qt::Key_F11));
+    aAbout = act(tr("About PDF ERA"), QStringLiteral("info"));
+    aShortcuts = act(tr("Keyboard Shortcuts"), QStringLiteral("help"), QKeySequence(Qt::Key_F1));
     aCopy = act(tr("Copy"), QStringLiteral("copy"), QKeySequence(), tr("Copy selected text"));
     aSelectAll = act(tr("Select All"), QString(), QKeySequence::SelectAll, tr("Select all text on the page"));
 
@@ -351,6 +354,10 @@ void MainWindow::buildActions()
 
 void MainWindow::buildCommentActions()
 {
+    aFindTop = act(tr("Find..."), QStringLiteral("search"), QKeySequence(), tr("Find in this document (Ctrl+F)"));
+    aSearchTop = act(tr("Search..."), QStringLiteral("search-folder"), QKeySequence(), tr("Search pane: this document, open documents or a folder"));
+    connect(aFindTop, &QAction::triggered, aFind, &QAction::trigger);
+    connect(aSearchTop, &QAction::triggered, aSearch, &QAction::trigger);
     aSave = act(tr("Save"), QStringLiteral("save"), QKeySequence::Save, tr("Save comments into the PDF (only the changes are appended)"));
     aUndo = act(tr("Undo"), QStringLiteral("undo"), QKeySequence::Undo);
     aRedo = act(tr("Redo"), QStringLiteral("redo"), QKeySequence(Qt::CTRL | Qt::Key_Y));
@@ -378,7 +385,7 @@ void MainWindow::buildCommentActions()
         { QT_TR_NOOP("Oval"), "oval", AnnotKind::Oval, nullptr },
         { QT_TR_NOOP("Cloud"), "cloud", AnnotKind::Cloud, QT_TR_NOOP("Revision cloud: click each corner, double-click to finish") },
         { QT_TR_NOOP("Pencil"), "pencil", AnnotKind::Pencil, nullptr },
-        { QT_TR_NOOP("Area\nHighlight"), "area-highlight", AnnotKind::AreaHighlight, QT_TR_NOOP("Mark an area of the drawing") },
+        { QT_TR_NOOP("Highlight Area"), "area-highlight", AnnotKind::AreaHighlight, QT_TR_NOOP("Mark an area of the drawing") },
         { QT_TR_NOOP("Stamp"), "stamp", AnnotKind::Stamp, QT_TR_NOOP("Click or drag to place the stamp") },
     };
     for (const Def &d : defs) {
@@ -420,7 +427,7 @@ void MainWindow::buildCommentActions()
     connect(aPaneComments, &QAction::triggered, this, [this] {
         setSidePane(m_sideStack->currentIndex() == 4 && m_sideContainer->isVisible() ? -1 : 4);
     });
-    aPaneFormat = act(tr("Format Pane"), QStringLiteral("format"), QKeySequence(), tr("Format pane"));
+    aPaneFormat = act(tr("Properties"), QStringLiteral("properties"), QKeySequence(Qt::CTRL | Qt::Key_J), tr("Properties pane"));
     aPaneFormat->setCheckable(true);
     connect(aPaneFormat, &QAction::toggled, this, [this](bool on) { showFormatPane(on); });
     aSummarize = act(tr("Summarize Comments"), QStringLiteral("summarize"), QKeySequence(), tr("Export all comments to a CSV table"));
@@ -539,10 +546,10 @@ void MainWindow::buildRibbon()
     quick->setObjectName(QStringLiteral("QuickBar"));
     quick->setAttribute(Qt::WA_StyledBackground);
     auto *qh = new QHBoxLayout(quick);
-    qh->setContentsMargins(8, 4, 8, 2);
-    qh->setSpacing(2);
+    qh->setContentsMargins(6, 2, 6, 1);
+    qh->setSpacing(1);
     auto *logo = new QLabel(quick);
-    logo->setPixmap(Icons::appIcon().pixmap(22, 22));
+    logo->setPixmap(Icons::appIcon().pixmap(20, 20));
     qh->addWidget(logo);
     qh->addSpacing(6);
     for (QAction *a : { aOpen, aSave, aPrint, aUndo, aRedo }) {
@@ -551,22 +558,19 @@ void MainWindow::buildRibbon()
         b->setIconSize(QSize(18, 18));
         qh->addWidget(b);
     }
-    auto *hb = new QToolButton(quick);
-    hb->setDefaultAction(aHand);
-    hb->setIconSize(QSize(18, 18));
-    qh->addWidget(hb);
-    qh->addSpacing(16);
+    qh->addStretch(1);
+    // Document title centred in the title row, as in PDF-XChange.
     m_titleLabel = new QLabel(QStringLiteral("PDF ERA"), quick);
-    m_titleLabel->setStyleSheet(QStringLiteral("font-weight:600"));
+    m_titleLabel->setObjectName(QStringLiteral("QuickTitle"));
     qh->addWidget(m_titleLabel);
-    qh->addStretch();
+    qh->addStretch(1);
     m_topSearch = new QLineEdit(quick);
     m_topSearch->setObjectName(QStringLiteral("TopSearch"));
-    m_topSearch->setPlaceholderText(tr("Search  (Enter = this document, Ctrl+Enter = Search pane)"));
+    m_topSearch->setPlaceholderText(tr("Quick search (Ctrl+Enter: all files)"));
     m_topSearch->setClearButtonEnabled(true);
     m_topSearch->addAction(Icons::get(QStringLiteral("search")), QLineEdit::LeadingPosition);
     qh->addWidget(m_topSearch);
-    qh->addStretch();
+    qh->addSpacing(6);
     auto *themeBtn = new QToolButton(quick);
     themeBtn->setDefaultAction(aTheme);
     themeBtn->setIconSize(QSize(18, 18));
@@ -610,86 +614,124 @@ void MainWindow::buildRibbon()
     fileAct->setMenu(fileMenu);
     m_ribbon->setFileMenuAction(fileAct);
 
+    QHash<AnnotKind, QAction *> by;
+    for (auto it = m_commentActs.cbegin(); it != m_commentActs.cend(); ++it)
+        by.insert(it.value(), it.key());
+
+    // Home: the everyday tools, as in PDF-XChange.
     RibbonPage *home = m_ribbon->addTab(tr("Home"));
-    home->addLarge(aHand);
-    home->addLarge(aSelect);
-    home->addLarge(aSnapshot);
-    home->addSeparator();
+    home->beginGroup(tr("Tools"));
+    home->addSmallColumn({ aHand, aSelect, aSnapshot });
+    home->beginGroup(tr("Comment"));
+    home->addSmallColumn({ by[AnnotKind::Typewriter], by[AnnotKind::Note], by[AnnotKind::Highlight] });
+    home->addSmallColumn({ by[AnnotKind::Polyline], by[AnnotKind::Cloud], by[AnnotKind::Stamp] });
+    home->beginGroup(tr("Zoom"));
     home->addLarge(aZoomIn);
     home->addLarge(aZoomOut);
-    home->addSmallColumn({ aMarquee, aLoupe, aActual });
-    home->addSeparator();
-    home->addLarge(aFitPage);
-    home->addLarge(aFitWidth);
-    home->addSmallColumn({ aRotL, aRotR });
-    home->addSeparator();
+    home->addSmallColumn({ aActual, aFitPage, aFitWidth });
+    home->beginGroup(tr("View"));
+    home->addSmallColumn({ aMarquee, aLoupe, aRotR });
+    home->beginGroup(tr("Find"));
     home->addLarge(aFind);
     home->addLarge(aSearch);
-    home->addSeparator();
+    home->beginGroup(tr("Convert"));
     home->addLarge(aOcr);
     home->finish();
 
-    RibbonPage *comment = m_ribbon->addTab(tr("Comment"));
-    {
-        QHash<AnnotKind, QAction *> by;
-        for (auto it = m_commentActs.cbegin(); it != m_commentActs.cend(); ++it)
-            by.insert(it.value(), it.key());
-        comment->addLarge(aHand);
-        comment->addSeparator();
-        comment->addLarge(by[AnnotKind::Note]);
-        comment->addLarge(by[AnnotKind::Highlight]);
-        comment->addSmallColumn({ by[AnnotKind::Underline], by[AnnotKind::StrikeOut], by[AnnotKind::Squiggly] });
-        comment->addSmallColumn({ by[AnnotKind::ReplaceText], by[AnnotKind::InsertText] });
-        comment->addSeparator();
-        comment->addLarge(by[AnnotKind::Typewriter]);
-        comment->addSmallColumn({ by[AnnotKind::TextBox], by[AnnotKind::Callout] });
-        comment->addSeparator();
-        comment->addSmallColumn({ by[AnnotKind::Line], by[AnnotKind::Arrow], by[AnnotKind::Polyline] });
-        comment->addSmallColumn({ by[AnnotKind::Rectangle], by[AnnotKind::Oval], by[AnnotKind::Polygon] });
-        comment->addSmallColumn({ by[AnnotKind::Cloud], by[AnnotKind::Pencil] });
-        comment->addLarge(by[AnnotKind::AreaHighlight]);
-        comment->addLarge(aStamp);
-        comment->addSeparator();
-        comment->addSmallColumn({ aKeepTool, aUndo, aRedo });
-        comment->addSmallColumn({ aDeleteComment, aGroup, aUngroup });
-        comment->addSmallColumn({ aPaneComments, aPaneFormat, aSummarize });
-        comment->addSeparator();
-        comment->addLarge(aSave);
-    }
-
+    // View.
     RibbonPage *view = m_ribbon->addTab(tr("View"));
-    view->addLarge(aHand);
-    view->addLarge(aSelect);
-    view->addSeparator();
-    view->addSmallColumn({ aSingle, aContinuous });
-    view->addSmallColumn({ aFacing, aContFacing });
-    view->addSeparator();
-    view->addLarge(aRotL);
-    view->addLarge(aRotR);
-    view->addSeparator();
+    view->beginGroup(tr("Tools"));
+    view->addSmallColumn({ aHand, aSelect, aSnapshot });
+    view->beginGroup(tr("Page Display"));
+    view->addIconGrid({ aSingle, aContinuous, aFacing, aContFacing }, 2);
+    view->beginGroup(tr("Zoom"));
+    view->addLarge(aZoomIn);
+    view->addLarge(aZoomOut);
+    view->addSmallColumn({ aActual, aFitPage, aFitWidth });
+    view->addSmallColumn({ aMarquee, aLoupe });
+    view->beginGroup(tr("Rotate View"));
+    view->addSmallColumn({ aRotL, aRotR });
+    view->beginGroup(tr("Panes"));
     view->addSmallColumn({ aPaneBookmarks, aPanePages, aPaneLayers });
-    view->addSmallColumn({ aPaneAttach, aPaneSearch });
-    view->addSeparator();
-    view->addLarge(aLoupe);
+    view->addSmallColumn({ aPaneAttach, aPaneComments, aPaneSearch });
+    view->addSmallColumn({ aPaneFormat });
+    view->beginGroup(tr("Window"));
     view->addLarge(aTheme);
     view->addLarge(aFullScreen);
     view->finish();
 
-    RibbonPage *search = m_ribbon->addTab(tr("Search"));
-    search->addLarge(aFind);
-    search->addLarge(aSearch);
-    search->addLarge(aFolderSearch);
-    search->finish();
+    // Comment: PDF-XChange's groups (Tools, Text, Note, Text Markup, Drawing, Manage Comments).
+    RibbonPage *comment = m_ribbon->addTab(tr("Comment"));
+    comment->beginGroup(tr("Tools"));
+    comment->addSmallColumn({ aHand, aSelect, aKeepTool });
+    comment->beginGroup(tr("Text"));
+    comment->addSmallColumn({ by[AnnotKind::Typewriter], by[AnnotKind::TextBox], by[AnnotKind::Callout] });
+    comment->beginGroup(tr("Note"));
+    comment->addSmallColumn({ by[AnnotKind::Note] });
+    comment->beginGroup(tr("Text Markup"));
+    comment->addSmallColumn({ by[AnnotKind::Highlight], by[AnnotKind::AreaHighlight] });
+    comment->addSmallColumn({ by[AnnotKind::Underline], by[AnnotKind::StrikeOut], by[AnnotKind::Squiggly] });
+    comment->addSmallColumn({ by[AnnotKind::ReplaceText], by[AnnotKind::InsertText] });
+    comment->beginGroup(tr("Drawing"));
+    comment->addIconGrid({ by[AnnotKind::Line], by[AnnotKind::Arrow], by[AnnotKind::Rectangle], by[AnnotKind::Oval],
+                           by[AnnotKind::Polygon], by[AnnotKind::Cloud] });
+    comment->addSmallColumn({ by[AnnotKind::Polyline], by[AnnotKind::Pencil] });
+    comment->addLarge(aStamp);
+    comment->beginGroup(tr("Edit"));
+    comment->addSmallColumn({ aUndo, aRedo, aDeleteComment });
+    comment->addSmallColumn({ aGroup, aUngroup });
+    comment->beginGroup(tr("Manage Comments"));
+    comment->addLarge(aSummarize);
+    comment->addSmallColumn({ aPaneComments, aPaneFormat, aSave });
+    comment->finish();
 
+    // Convert.
     RibbonPage *convert = m_ribbon->addTab(tr("Convert"));
+    convert->beginGroup(tr("OCR"));
     convert->addLarge(aOcr);
     convert->addLarge(aBatchOcr);
     convert->finish();
 
+    // Bookmarks.
+    RibbonPage *bookmarks = m_ribbon->addTab(tr("Bookmarks"));
+    bookmarks->beginGroup(tr("Panes"));
+    bookmarks->addLarge(aPaneBookmarks);
+    bookmarks->addLarge(aPaneLayers);
+    bookmarks->finish();
+
+    // Help.
     RibbonPage *help = m_ribbon->addTab(tr("Help"));
+    help->beginGroup(tr("Help"));
     help->addLarge(aShortcuts);
     help->addLarge(aAbout);
     help->finish();
+
+    // Format: contextual, shown while a comment is selected or a comment tool is active.
+    RibbonPage *format = m_ribbon->addContextTab(tr("Format"));
+    m_formatCtl = new FormatControls(this);
+    format->beginGroup(tr("Style"));
+    m_formatCtl->stroke->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
+    m_formatCtl->fill->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
+    format->addWidgetColumn({ m_formatCtl->stroke, m_formatCtl->fill, m_formatCtl->opacity });
+    format->beginGroup(tr("Line"));
+    format->addWidgetColumn({ m_formatCtl->width, m_formatCtl->dash, m_formatCtl->cloud });
+    format->beginGroup(tr("Line Endings"));
+    format->addWidgetColumn({ m_formatCtl->start, m_formatCtl->end });
+    format->beginGroup(tr("Text"));
+    format->addWidgetColumn({ m_formatCtl->fontSize });
+    format->beginGroup(tr("Arrange"));
+    format->addSmallColumn({ aGroup, aUngroup, aDeleteComment });
+    format->beginGroup(tr("Properties"));
+    format->addLarge(aPaneFormat);
+    format->finish();
+    connect(m_formatCtl, &FormatControls::activeChanged, this, [this](bool on) {
+        const bool was = m_ribbon->contextTabVisible();
+        m_ribbon->setContextTabVisible(on, on && !was && m_ribbon->currentTab() == 2);
+    });
+
+    // Right end of the tab row, as PDF-XChange's Find... / Search...
+    m_ribbon->addTrailingAction(aFindTop);
+    m_ribbon->addTrailingAction(aSearchTop);
 
     tv->addWidget(m_ribbon);
     setMenuWidget(top);
@@ -746,6 +788,25 @@ void MainWindow::buildCentral()
     m_comments = new CommentsPane(m_sideStack);
     m_sideStack->addWidget(m_comments);
     sc->addWidget(m_sideStack);
+    // Tabs of the opened panes along the bottom, as in PDF-XChange.
+    m_paneTabs = new QTabBar(m_sideContainer);
+    m_paneTabs->setObjectName(QStringLiteral("PaneTabs"));
+    m_paneTabs->setTabsClosable(true);
+    m_paneTabs->setDrawBase(false);
+    m_paneTabs->setExpanding(false);
+    m_paneTabs->setElideMode(Qt::ElideRight);
+    m_paneTabs->setMinimumHeight(24);
+    sc->addWidget(m_paneTabs);
+    connect(m_paneTabs, &QTabBar::tabBarClicked, this, [this](int i) {
+        if (i >= 0)
+            setSidePane(m_paneTabs->tabData(i).toInt());
+    });
+    connect(m_paneTabs, &QTabBar::tabCloseRequested, this, [this](int i) {
+        const int pane = m_paneTabs->tabData(i).toInt();
+        m_paneTabs->removeTab(i);
+        if (pane == m_sideStack->currentIndex())
+            setSidePane(m_paneTabs->count() ? m_paneTabs->tabData(qMax(0, i - 1)).toInt() : -1);
+    });
     m_sideContainer->setMinimumWidth(180);
 
     m_tabs = new QTabWidget(m_splitter);
@@ -755,6 +816,26 @@ void MainWindow::buildCentral()
     m_tabs->setMovable(true);
     m_tabs->setElideMode(Qt::ElideMiddle);
     m_tabs->tabBar()->setExpanding(false);
+    {
+        auto *corner = new QWidget(m_tabs);
+        corner->setObjectName(QStringLiteral("DocTabCorner"));
+        corner->setAttribute(Qt::WA_StyledBackground);
+        auto *ch = new QHBoxLayout(corner);
+        ch->setContentsMargins(0, 0, 2, 0);
+        ch->setSpacing(0);
+        auto *plus = new QToolButton(corner);
+        plus->setText(QStringLiteral("+"));
+        plus->setToolTip(tr("Open a document"));
+        connect(plus, &QToolButton::clicked, aOpen, &QAction::trigger);
+        auto *closeDoc = new QToolButton(corner);
+        closeDoc->setText(QStringLiteral("✕"));
+        closeDoc->setToolTip(tr("Close the document (Ctrl+W)"));
+        connect(closeDoc, &QToolButton::clicked, aClose, &QAction::trigger);
+        ch->addWidget(plus);
+        ch->addStretch();
+        ch->addWidget(closeDoc);
+        m_tabs->setCornerWidget(corner, Qt::TopRightCorner);
+    }
     connect(m_tabs, &QTabWidget::currentChanged, this, &MainWindow::onTabChanged);
     connect(m_tabs, &QTabWidget::tabCloseRequested, this, &MainWindow::onTabClose);
     connect(m_tabs->tabBar(), &QTabBar::tabBarClicked, this, [this](int i) {
@@ -766,10 +847,10 @@ void MainWindow::buildCentral()
     m_search->setMinimumWidth(260);
     m_search->hide();
 
-    m_format = new FormatPane(m_splitter);
-    m_format->setMinimumWidth(250);
+    m_format = new PropertiesPane(m_splitter);
+    m_format->setMinimumWidth(240);
     m_format->hide();
-    connect(m_format, &FormatPane::closeRequested, this, [this] { showFormatPane(false); });
+    connect(m_format, &PropertiesPane::closeRequested, this, [this] { showFormatPane(false); });
 
     m_splitter->addWidget(m_sideContainer);
     m_splitter->addWidget(m_tabs);
@@ -798,6 +879,18 @@ void MainWindow::setSidePane(int index)
     } else {
         m_sideStack->setCurrentIndex(index);
         m_sideContainer->show();
+        static const char *names[] = { QT_TR_NOOP("Bookmarks"), QT_TR_NOOP("Thumbnails"), QT_TR_NOOP("Layers"),
+                                       QT_TR_NOOP("Attachments"), QT_TR_NOOP("Comments") };
+        int tab = -1;
+        for (int i = 0; i < m_paneTabs->count(); ++i)
+            if (m_paneTabs->tabData(i).toInt() == index)
+                tab = i;
+        if (tab < 0 && index < 5) {
+            tab = m_paneTabs->addTab(tr(names[index]));
+            m_paneTabs->setTabData(tab, index);
+        }
+        if (tab >= 0)
+            m_paneTabs->setCurrentIndex(tab);
         if (index == 1)
             if (auto v = currentView())
                 m_thumbs->setCurrent(v->currentPage(), v->visibleAreaOnPage(v->currentPage()));
@@ -825,19 +918,34 @@ void MainWindow::buildStatusBar()
             m_ocrCancelFlag->store(true);
         m_ocrLabel->setText(tr("Cancelling..."));
     });
-    sb->addWidget(m_ocrLabel);
-    sb->addWidget(m_ocrProgress);
-    sb->addWidget(m_ocrCancel);
-    m_ocrLabel->hide();
-    m_ocrProgress->hide();
-    m_ocrCancel->hide();
-
-    auto *nav = new QWidget(sb);
-    auto *h = new QHBoxLayout(nav);
-    h->setContentsMargins(0, 0, 8, 0);
+    // PDF-XChange layout: Options at the left, page navigation in the middle, view modes and zoom at the right.
+    auto *bar = new QWidget(sb);
+    auto *h = new QHBoxLayout(bar);
+    h->setContentsMargins(2, 0, 4, 0);
     h->setSpacing(2);
-    auto btn = [nav, h](QAction *a) {
-        auto *b = new QToolButton(nav);
+    auto *options = new QToolButton(bar);
+    options->setText(tr("Options..."));
+    options->setIcon(Icons::get(QStringLiteral("properties")));
+    options->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
+    options->setPopupMode(QToolButton::InstantPopup);
+    auto *optMenu = new QMenu(options);
+    optMenu->addActions({ aSingle, aContinuous, aFacing, aContFacing });
+    optMenu->addSeparator();
+    optMenu->addActions({ aRotL, aRotR });
+    optMenu->addSeparator();
+    optMenu->addAction(aTheme);
+    options->setMenu(optMenu);
+    h->addWidget(options);
+    m_msgLabel = new QLabel(bar);
+    m_msgLabel->setMinimumWidth(40);
+    h->addWidget(m_msgLabel, 0);
+    connect(sb, &QStatusBar::messageChanged, m_msgLabel, &QLabel::setText);
+    h->addWidget(m_ocrLabel);
+    h->addWidget(m_ocrProgress);
+    h->addWidget(m_ocrCancel);
+    h->addStretch(1);
+    auto btn = [bar, h](QAction *a) {
+        auto *b = new QToolButton(bar);
         b->setDefaultAction(a);
         b->setIconSize(QSize(16, 16));
         h->addWidget(b);
@@ -845,34 +953,45 @@ void MainWindow::buildStatusBar()
     };
     btn(aFirst);
     btn(aPrev);
-    m_pageEdit = new QLineEdit(nav);
-    m_pageEdit->setFixedWidth(56);
-    m_pageEdit->setAlignment(Qt::AlignCenter);
+    m_pageEdit = new QLineEdit(bar);
+    m_pageEdit->setFixedWidth(80);
+    m_pageEdit->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
     m_pageEdit->setToolTip(tr("Page number (Ctrl+Shift+N)"));
     h->addWidget(m_pageEdit);
-    m_pageCount = new QLabel(QStringLiteral("/ 0"), nav);
+    m_pageCount = new QLabel(QStringLiteral("/ 0"), bar);
     h->addWidget(m_pageCount);
     btn(aNext);
     btn(aLast);
-    h->addSpacing(12);
+    h->addStretch(1);
     for (QAction *a : { aSingle, aContinuous, aFacing, aContFacing })
         btn(a);
-    h->addSpacing(12);
-    btn(aZoomOut);
-    m_zoomSlider = new QSlider(Qt::Horizontal, nav);
-    m_zoomSlider->setRange(0, 1000);
-    m_zoomSlider->setFixedWidth(130);
-    h->addWidget(m_zoomSlider);
-    btn(aZoomIn);
-    m_zoomCombo = new QComboBox(nav);
+    h->addSpacing(8);
+    m_zoomCombo = new QComboBox(bar);
     m_zoomCombo->setEditable(true);
-    m_zoomCombo->setFixedWidth(92);
+    m_zoomCombo->setFixedWidth(86);
     m_zoomCombo->addItems({ QStringLiteral("10%"), QStringLiteral("25%"), QStringLiteral("50%"), QStringLiteral("75%"),
                             QStringLiteral("100%"), QStringLiteral("125%"), QStringLiteral("150%"), QStringLiteral("200%"),
                             QStringLiteral("400%"), QStringLiteral("800%"), QStringLiteral("1600%"),
                             QStringLiteral("3200%"), QStringLiteral("6400%"), tr("Fit Page"), tr("Fit Width") });
     h->addWidget(m_zoomCombo);
-    sb->addPermanentWidget(nav);
+    auto roundBtn = [bar, h](const QString &icon, QAction *a) {
+        auto *b = new QToolButton(bar);
+        b->setIcon(Icons::get(icon));
+        b->setToolTip(a->toolTip().isEmpty() ? a->text() : a->toolTip());
+        b->setIconSize(QSize(16, 16));
+        QObject::connect(b, &QToolButton::clicked, a, &QAction::trigger);
+        h->addWidget(b);
+    };
+    roundBtn(QStringLiteral("zoom-minus"), aZoomOut);
+    m_zoomSlider = new QSlider(Qt::Horizontal, bar);
+    m_zoomSlider->setRange(0, 1000);
+    m_zoomSlider->setFixedWidth(120);
+    h->addWidget(m_zoomSlider);
+    roundBtn(QStringLiteral("zoom-plus"), aZoomIn);
+    m_ocrLabel->hide();
+    m_ocrProgress->hide();
+    m_ocrCancel->hide();
+    sb->addPermanentWidget(bar, 1);
 
     connect(m_pageEdit, &QLineEdit::returnPressed, this, [this] {
         PageView *v = currentView();
@@ -1332,6 +1451,7 @@ void MainWindow::onTabChanged(int)
     m_layers->setDocument(doc);
     m_attachments->setDocument(doc);
     m_format->setView(t ? t->view() : nullptr);
+    m_formatCtl->setView(t ? t->view() : nullptr);
     m_comments->setView(t ? t->view() : nullptr);
     m_search->setCurrentDocumentPath(doc ? doc->path() : QString());
     QStringList open;

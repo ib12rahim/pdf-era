@@ -8,6 +8,10 @@
 #include <QComboBox>
 #include <QDoubleSpinBox>
 #include <QFile>
+#include <QFileInfo>
+#include <QMenu>
+#include <QWidgetAction>
+#include <QTimer>
 #include <QFormLayout>
 #include <QHBoxLayout>
 #include <QHeaderView>
@@ -141,296 +145,20 @@ void ColorRow::updateMarks()
     m_more->setIcon(m_color.isValid() ? swatch(m_color, 16) : QIcon());
 }
 
-// ---------------------------------------------------------------------------- FormatPane
+// ---------------------------------------------------------------------------- style changes
 
-FormatPane::FormatPane(QWidget *parent)
-    : QWidget(parent)
+void applyCommentStyle(PageView *v, const AnnotStyle &s, int fields)
 {
-    setObjectName(QStringLiteral("FormatPane"));
-    auto *outer = new QVBoxLayout(this);
-    outer->setContentsMargins(0, 0, 0, 0);
-    outer->setSpacing(0);
-    auto *head = new QWidget(this);
-    head->setObjectName(QStringLiteral("PaneTitle"));
-    auto *hl = new QHBoxLayout(head);
-    hl->setContentsMargins(10, 6, 4, 6);
-    m_title = new QLabel(tr("Format"), head);
-    hl->addWidget(m_title, 1);
-    auto *close = new QToolButton(head);
-    close->setIcon(Icons::get(QStringLiteral("close")));
-    close->setAutoRaise(true);
-    connect(close, &QToolButton::clicked, this, &FormatPane::closeRequested);
-    hl->addWidget(close);
-    outer->addWidget(head);
-
-    auto *scroll = new QScrollArea(this);
-    scroll->setWidgetResizable(true);
-    scroll->setFrameShape(QFrame::NoFrame);
-    auto *body = new QWidget(scroll);
-    auto *f = new QFormLayout(body);
-    f->setContentsMargins(10, 8, 10, 8);
-    f->setVerticalSpacing(8);
-    f->setLabelAlignment(Qt::AlignLeft);
-    m_hint = new QLabel(body);
-    m_hint->setWordWrap(true);
-    f->addRow(m_hint);
-
-    m_color = new ColorRow(false, body);
-    f->addRow(tr("Colour"), m_color);
-    connect(m_color, &ColorRow::picked, this, [this](const QColor &c) {
-        AnnotStyle s;
-        s.color = c;
-        apply(s, StyleColor);
-    });
-    m_fill = new ColorRow(true, body);
-    f->addRow(tr("Fill"), m_fill);
-    connect(m_fill, &ColorRow::picked, this, [this](const QColor &c) {
-        AnnotStyle s;
-        s.fill = c;
-        apply(s, StyleFill);
-    });
-
-    auto *op = new QWidget(body);
-    auto *ol = new QHBoxLayout(op);
-    ol->setContentsMargins(0, 0, 0, 0);
-    m_opacity = new QSlider(Qt::Horizontal, op);
-    m_opacity->setRange(0, 100);
-    m_opacitySpin = new QSpinBox(op);
-    m_opacitySpin->setRange(0, 100);
-    m_opacitySpin->setSuffix(QStringLiteral(" %"));
-    ol->addWidget(m_opacity, 1);
-    ol->addWidget(m_opacitySpin);
-    f->addRow(tr("Opacity"), op);
-    connect(m_opacity, &QSlider::valueChanged, m_opacitySpin, &QSpinBox::setValue);
-    connect(m_opacitySpin, qOverload<int>(&QSpinBox::valueChanged), m_opacity, &QSlider::setValue);
-    connect(m_opacity, &QSlider::sliderReleased, this, [this] {
-        AnnotStyle s;
-        s.opacity = m_opacity->value() / 100.0;
-        apply(s, StyleOpacity);
-    });
-    connect(m_opacitySpin, &QSpinBox::editingFinished, this, [this] {
-        AnnotStyle s;
-        s.opacity = m_opacitySpin->value() / 100.0;
-        apply(s, StyleOpacity);
-    });
-
-    m_width = new QDoubleSpinBox(body);
-    m_width->setRange(0, 72);
-    m_width->setDecimals(1);
-    m_width->setSingleStep(0.5);
-    m_width->setSuffix(tr(" pt"));
-    f->addRow(tr("Thickness"), m_width);
-    connect(m_width, &QDoubleSpinBox::editingFinished, this, [this] {
-        AnnotStyle s;
-        s.width = m_width->value();
-        apply(s, StyleWidth);
-    });
-    m_dash = new QComboBox(body);
-    m_dash->addItems({ tr("Solid"), tr("Dashed"), tr("Dotted") });
-    f->addRow(tr("Line style"), m_dash);
-    connect(m_dash, qOverload<int>(&QComboBox::activated), this, [this](int i) {
-        AnnotStyle s;
-        s.dash = i;
-        s.width = m_width->value();
-        apply(s, StyleDash);
-    });
-    m_start = new QComboBox(body);
-    m_end = new QComboBox(body);
-    m_start->addItems(kEndNames);
-    m_end->addItems(kEndNames);
-    f->addRow(tr("Line start"), m_start);
-    f->addRow(tr("Line end"), m_end);
-    auto ends = [this] {
-        AnnotStyle s;
-        s.startEnd = m_start->currentIndex();
-        s.endEnd = m_end->currentIndex();
-        apply(s, StyleEnds);
-    };
-    connect(m_start, qOverload<int>(&QComboBox::activated), this, ends);
-    connect(m_end, qOverload<int>(&QComboBox::activated), this, ends);
-
-    auto *cl = new QWidget(body);
-    auto *cll = new QHBoxLayout(cl);
-    cll->setContentsMargins(0, 0, 0, 0);
-    m_cloud = new QCheckBox(tr("Cloudy"), cl);
-    m_cloudI = new QDoubleSpinBox(cl);
-    m_cloudI->setRange(0.5, 2.0);
-    m_cloudI->setSingleStep(0.5);
-    m_cloudI->setValue(1);
-    cll->addWidget(m_cloud);
-    cll->addWidget(m_cloudI);
-    cll->addStretch();
-    f->addRow(tr("Border"), cl);
-    auto cloud = [this] {
-        AnnotStyle s;
-        s.cloud = m_cloud->isChecked() ? m_cloudI->value() : 0;
-        apply(s, StyleCloud);
-    };
-    connect(m_cloud, &QCheckBox::clicked, this, cloud);
-    connect(m_cloudI, &QDoubleSpinBox::editingFinished, this, cloud);
-
-    m_fontSize = new QDoubleSpinBox(body);
-    m_fontSize->setRange(4, 144);
-    m_fontSize->setSuffix(tr(" pt"));
-    m_align = new QComboBox(body);
-    m_align->addItems({ tr("Left"), tr("Centre"), tr("Right") });
-    f->addRow(tr("Font size"), m_fontSize);
-    f->addRow(tr("Align"), m_align);
-    auto font = [this] {
-        AnnotStyle s;
-        s.fontSize = m_fontSize->value();
-        s.align = m_align->currentIndex();
-        s.color = m_color->color();
-        apply(s, StyleFont);
-    };
-    connect(m_fontSize, &QDoubleSpinBox::editingFinished, this, font);
-    connect(m_align, qOverload<int>(&QComboBox::activated), this, font);
-
-    m_text = new QPlainTextEdit(body);
-    m_text->setFixedHeight(70);
-    m_text->setPlaceholderText(tr("Comment text"));
-    f->addRow(tr("Text"), m_text);
-    m_author = new QLineEdit(body);
-    f->addRow(tr("Author"), m_author);
-    m_subject = new QLineEdit(body);
-    f->addRow(tr("Subject"), m_subject);
-    m_status = new QComboBox(body);
-    m_status->addItems({ tr("None"), tr("Accepted"), tr("Rejected"), tr("Cancelled"), tr("Completed") });
-    f->addRow(tr("Status"), m_status);
-    connect(m_author, &QLineEdit::editingFinished, this, &FormatPane::applyMeta);
-    connect(m_subject, &QLineEdit::editingFinished, this, &FormatPane::applyMeta);
-    connect(m_status, qOverload<int>(&QComboBox::activated), this, &FormatPane::applyMeta);
-    connect(m_text, &QPlainTextEdit::textChanged, this, [this] {
-        if (!m_loading)
-            m_text->setProperty("dirty", true);
-    });
-
-    m_default = new QPushButton(tr("Set as default for this tool"), body);
-    f->addRow(m_default);
-    connect(m_default, &QPushButton::clicked, this, [this] {
-        if (!m_view)
-            return;
-        const auto sel = m_view->selectedAnnotInfos();
-        if (sel.isEmpty())
-            return;
-        PageView::setDefaultStyle(sel.first().kind, sel.first().style);
-        m_hint->setText(tr("Saved as the default for %1.").arg(annotKindName(sel.first().kind)));
-    });
-    scroll->setWidget(body);
-    outer->addWidget(scroll, 1);
-    // Text: written shortly after typing stops.
-    auto *commitText = new QTimer(this);
-    commitText->setInterval(800);
-    commitText->setSingleShot(true);
-    connect(m_text, &QPlainTextEdit::textChanged, commitText, [commitText, this] {
-        if (!m_loading)
-            commitText->start();
-    });
-    connect(commitText, &QTimer::timeout, this, &FormatPane::applyMeta);
-    refresh();
-}
-
-void FormatPane::setView(PageView *v)
-{
-    if (m_view)
-        disconnect(m_view, nullptr, this, nullptr);
-    m_view = v;
-    if (v) {
-        connect(v, &PageView::annotSelectionChanged, this, &FormatPane::refresh);
-        connect(v, &PageView::toolChanged, this, &FormatPane::refresh);
-    }
-    refresh();
-}
-
-void FormatPane::enableFor(AnnotKind k, bool any)
-{
-    m_color->setEnabled(any);
-    m_fill->setEnabled(any && hasFill(k));
-    m_opacity->setEnabled(any);
-    m_opacitySpin->setEnabled(any);
-    m_width->setEnabled(any && hasStroke(k));
-    m_dash->setEnabled(any && hasStroke(k) && k != AnnotKind::Pencil);
-    m_start->setEnabled(any && hasEnds(k));
-    m_end->setEnabled(any && hasEnds(k));
-    m_cloud->setEnabled(any && hasCloud(k));
-    m_cloudI->setEnabled(any && hasCloud(k));
-    m_fontSize->setEnabled(any && hasFont(k));
-    m_align->setEnabled(any && hasFont(k));
-}
-
-void FormatPane::refresh()
-{
-    m_loading = true;
-    QVector<AnnotInfo> sel = m_view ? m_view->selectedAnnotInfos() : QVector<AnnotInfo>();
-    const bool editMeta = sel.size() == 1;
-    AnnotStyle s;
-    if (!sel.isEmpty()) {
-        m_kind = sel.first().kind;
-        s = sel.first().style;
-        m_title->setText(sel.size() == 1 ? tr("Format - %1").arg(annotKindName(m_kind))
-                                         : tr("Format - %1 comments").arg(sel.size()));
-        m_hint->setText(sel.first().locked ? tr("This comment is locked.") : QString());
-        m_hint->setVisible(sel.first().locked);
-        m_default->setEnabled(true);
-    } else if (m_view && m_view->commentKind() != AnnotKind::None) {
-        m_kind = m_view->commentKind();
-        s = PageView::defaultStyle(m_kind);
-        m_title->setText(tr("Format - %1 tool").arg(annotKindName(m_kind)));
-        m_hint->setText(tr("Settings for new %1 comments.").arg(annotKindName(m_kind).toLower()));
-        m_hint->setVisible(true);
-        m_default->setEnabled(false);
-    } else {
-        m_kind = AnnotKind::None;
-        m_title->setText(tr("Format"));
-        m_hint->setText(tr("Select a comment or a comment tool."));
-        m_hint->setVisible(true);
-        m_default->setEnabled(false);
-    }
-    const bool any = m_kind != AnnotKind::None;
-    enableFor(m_kind, any);
-    m_color->setColor(s.color);
-    m_fill->setColor(s.fill);
-    m_opacity->setValue(qRound(s.opacity * 100));
-    m_width->setValue(s.width);
-    m_dash->setCurrentIndex(s.dash);
-    m_start->setCurrentIndex(qBound(0, s.startEnd, 9));
-    m_end->setCurrentIndex(qBound(0, s.endEnd, 9));
-    m_cloud->setChecked(s.cloud > 0);
-    if (s.cloud > 0)
-        m_cloudI->setValue(s.cloud);
-    m_fontSize->setValue(s.fontSize);
-    m_align->setCurrentIndex(qBound(0, s.align, 2));
-    for (QWidget *w : std::initializer_list<QWidget *>{ m_text, m_author, m_subject, m_status })
-        w->setEnabled(editMeta);
-    if (editMeta) {
-        m_text->setPlainText(sel.first().contents);
-        m_author->setText(sel.first().author);
-        m_subject->setText(sel.first().subject);
-        const int si = m_status->findText(sel.first().status, Qt::MatchFixedString);
-        m_status->setCurrentIndex(si < 0 ? 0 : si);
-    } else {
-        m_text->clear();
-        m_author->clear();
-        m_subject->clear();
-        m_status->setCurrentIndex(0);
-    }
-    m_text->setProperty("dirty", false);
-    m_loading = false;
-}
-
-void FormatPane::apply(const AnnotStyle &s, int fields)
-{
-    if (m_loading || !m_view)
+    if (!v)
         return;
-    const QVector<int> objs = m_view->selectedAnnots();
+    const QVector<int> objs = v->selectedAnnots();
     if (!objs.isEmpty()) {
-        DocPtr d = m_view->document();
-        if (d)
-            d->setAnnotStyle(m_view->annotPage(), objs, s, fields);
+        if (DocPtr d = v->document())
+            d->setAnnotStyle(v->annotPage(), objs, s, fields);
         return;
     }
-    // No selection: the change becomes the tool's default (as in Foxit).
-    const AnnotKind k = m_view->commentKind();
+    // No selection: the change becomes the active tool's default (as in PDF-XChange).
+    const AnnotKind k = v->commentKind();
     if (k == AnnotKind::None)
         return;
     AnnotStyle d = PageView::defaultStyle(k);
@@ -445,23 +173,418 @@ void FormatPane::apply(const AnnotStyle &s, int fields)
     PageView::setDefaultStyle(k, d);
 }
 
-void FormatPane::applyMeta()
+// The style shown for the current selection or tool. ok = false: nothing to show.
+static AnnotStyle currentStyle(PageView *v, AnnotKind *kind, bool *ok)
 {
-    if (m_loading || !m_view)
+    *ok = false;
+    *kind = AnnotKind::None;
+    if (!v)
+        return AnnotStyle();
+    const auto sel = v->selectedAnnotInfos();
+    if (!sel.isEmpty()) {
+        *ok = true;
+        *kind = sel.first().kind;
+        return sel.first().style;
+    }
+    if (v->commentKind() != AnnotKind::None) {
+        *ok = true;
+        *kind = v->commentKind();
+        return PageView::defaultStyle(*kind);
+    }
+    return AnnotStyle();
+}
+
+// A colour button with a drop-down palette (PDF-XChange's Fill / Stroke colour pickers).
+ColorButton::ColorButton(bool allowNone, const QString &text, QWidget *parent)
+    : QToolButton(parent)
+{
+    setObjectName(QStringLiteral("RibbonButton"));
+    setText(text);
+    setToolButtonStyle(text.isEmpty() ? Qt::ToolButtonIconOnly : Qt::ToolButtonTextBesideIcon);
+    setPopupMode(QToolButton::InstantPopup);
+    setAutoRaise(true);
+    auto *menu = new QMenu(this);
+    auto *wa = new QWidgetAction(menu);
+    m_row = new ColorRow(allowNone, menu);
+    m_row->setContentsMargins(6, 6, 6, 6);
+    wa->setDefaultWidget(m_row);
+    menu->addAction(wa);
+    setMenu(menu);
+    connect(m_row, &ColorRow::picked, this, [this, menu](const QColor &c) {
+        setColor(c);
+        menu->close();
+        emit picked(c);
+    });
+    setColor(QColor());
+}
+
+void ColorButton::setColor(const QColor &c)
+{
+    m_color = c;
+    m_row->setColor(c);
+    setIcon(swatch(c, 16, !c.isValid()));
+}
+
+// ---------------------------------------------------------------------------- Format tab controls
+
+FormatControls::FormatControls(QObject *parent)
+    : QObject(parent)
+{
+    stroke = new ColorButton(false, tr("Stroke Color"));
+    fill = new ColorButton(true, tr("Fill Color"));
+    opacity = new QSpinBox;
+    opacity->setRange(0, 100);
+    opacity->setSuffix(QStringLiteral(" %"));
+    opacity->setPrefix(tr("Opacity  "));
+    width = new QDoubleSpinBox;
+    width->setRange(0, 72);
+    width->setDecimals(1);
+    width->setSingleStep(0.5);
+    width->setSuffix(tr(" pt"));
+    width->setPrefix(tr("Width  "));
+    dash = new QComboBox;
+    dash->addItems({ tr("Solid"), tr("Dashed"), tr("Dotted") });
+    start = new QComboBox;
+    end = new QComboBox;
+    start->addItems(kEndNames);
+    end->addItems(kEndNames);
+    start->setToolTip(tr("Line start"));
+    end->setToolTip(tr("Line end"));
+    cloud = new QCheckBox(tr("Cloudy border"));
+    fontSize = new QDoubleSpinBox;
+    fontSize->setRange(4, 144);
+    fontSize->setSuffix(tr(" pt"));
+    fontSize->setPrefix(tr("Font  "));
+    connect(stroke, &ColorButton::picked, this, [this](const QColor &c) { AnnotStyle s; s.color = c; apply(s, StyleColor); });
+    connect(fill, &ColorButton::picked, this, [this](const QColor &c) { AnnotStyle s; s.fill = c; apply(s, StyleFill); });
+    connect(opacity, &QSpinBox::editingFinished, this, [this] { AnnotStyle s; s.opacity = opacity->value() / 100.0; apply(s, StyleOpacity); });
+    connect(width, &QDoubleSpinBox::editingFinished, this, [this] { AnnotStyle s; s.width = width->value(); apply(s, StyleWidth); });
+    connect(dash, qOverload<int>(&QComboBox::activated), this, [this](int i) { AnnotStyle s; s.dash = i; s.width = width->value(); apply(s, StyleDash); });
+    auto ends = [this] { AnnotStyle s; s.startEnd = start->currentIndex(); s.endEnd = end->currentIndex(); apply(s, StyleEnds); };
+    connect(start, qOverload<int>(&QComboBox::activated), this, ends);
+    connect(end, qOverload<int>(&QComboBox::activated), this, ends);
+    connect(cloud, &QCheckBox::clicked, this, [this](bool on) { AnnotStyle s; s.cloud = on ? 1 : 0; apply(s, StyleCloud); });
+    connect(fontSize, &QDoubleSpinBox::editingFinished, this, [this] {
+        AnnotStyle s; s.fontSize = fontSize->value(); s.color = stroke->color(); apply(s, StyleFont);
+    });
+}
+
+void FormatControls::setView(PageView *v)
+{
+    if (m_view)
+        disconnect(m_view, nullptr, this, nullptr);
+    m_view = v;
+    if (v) {
+        connect(v, &PageView::annotSelectionChanged, this, &FormatControls::refresh);
+        connect(v, &PageView::toolChanged, this, &FormatControls::refresh);
+        if (DocPtr d = v->document())
+            connect(d.get(), &PdfDocument::annotationsChanged, this, &FormatControls::refresh);
+    }
+    refresh();
+}
+
+void FormatControls::apply(const AnnotStyle &s, int fields)
+{
+    if (!m_loading)
+        applyCommentStyle(m_view, s, fields);
+}
+
+void FormatControls::refresh()
+{
+    m_loading = true;
+    AnnotKind k;
+    bool ok;
+    const AnnotStyle s = currentStyle(m_view, &k, &ok);
+    stroke->setColor(s.color);
+    fill->setColor(s.fill);
+    opacity->setValue(qRound(s.opacity * 100));
+    width->setValue(s.width);
+    dash->setCurrentIndex(qBound(0, s.dash, 2));
+    start->setCurrentIndex(qBound(0, s.startEnd, 9));
+    end->setCurrentIndex(qBound(0, s.endEnd, 9));
+    cloud->setChecked(s.cloud > 0);
+    fontSize->setValue(s.fontSize);
+    stroke->setEnabled(ok);
+    fill->setEnabled(ok && hasFill(k));
+    opacity->setEnabled(ok);
+    width->setEnabled(ok && hasStroke(k));
+    dash->setEnabled(ok && hasStroke(k) && k != AnnotKind::Pencil);
+    start->setEnabled(ok && hasEnds(k));
+    end->setEnabled(ok && hasEnds(k));
+    cloud->setEnabled(ok && hasCloud(k));
+    fontSize->setEnabled(ok && hasFont(k));
+    m_loading = false;
+    emit activeChanged(ok);
+}
+
+// ---------------------------------------------------------------------------- PropertiesPane
+
+PropertiesPane::PropertiesPane(QWidget *parent)
+    : QWidget(parent)
+{
+    setObjectName(QStringLiteral("PropertiesPane"));
+    setAttribute(Qt::WA_StyledBackground);
+    auto *outer = new QVBoxLayout(this);
+    outer->setContentsMargins(0, 0, 0, 0);
+    outer->setSpacing(0);
+    auto *head = new QWidget(this);
+    head->setObjectName(QStringLiteral("PaneHeader"));
+    head->setAttribute(Qt::WA_StyledBackground);
+    auto *hl = new QHBoxLayout(head);
+    hl->setContentsMargins(6, 2, 2, 2);
+    m_title = new QLabel(tr("Properties"), head);
+    hl->addWidget(m_title, 1);
+    auto *close = new QToolButton(head);
+    close->setText(QStringLiteral("✕"));
+    close->setAutoRaise(true);
+    close->setToolTip(tr("Close"));
+    connect(close, &QToolButton::clicked, this, &PropertiesPane::closeRequested);
+    hl->addWidget(close);
+    outer->addWidget(head);
+    m_grid = new QTreeWidget(this);
+    m_grid->setObjectName(QStringLiteral("PropertyGrid"));
+    m_grid->setColumnCount(2);
+    m_grid->setHeaderHidden(true);
+    m_grid->setIndentation(10);
+    m_grid->setRootIsDecorated(true);
+    m_grid->setUniformRowHeights(true);
+    m_grid->header()->setSectionResizeMode(0, QHeaderView::Interactive);
+    m_grid->header()->resizeSection(0, 104);
+    m_grid->header()->setStretchLastSection(true);
+    outer->addWidget(m_grid, 1);
+    m_textTimer.setSingleShot(true);
+    m_textTimer.setInterval(700);
+    connect(&m_textTimer, &QTimer::timeout, this, &PropertiesPane::applyMeta);
+    rebuild();
+}
+
+void PropertiesPane::setView(PageView *v)
+{
+    if (m_view)
+        disconnect(m_view, nullptr, this, nullptr);
+    if (m_doc)
+        disconnect(m_doc.get(), nullptr, this, nullptr);
+    m_view = v;
+    m_doc = v ? v->document() : DocPtr();
+    if (v) {
+        connect(v, &PageView::annotSelectionChanged, this, &PropertiesPane::rebuild);
+        connect(v, &PageView::toolChanged, this, &PropertiesPane::rebuild);
+    }
+    if (m_doc)
+        connect(m_doc.get(), &PdfDocument::annotationsChanged, this, [this] {
+            if (!m_editing)
+                rebuild();
+        });
+    rebuild();
+}
+
+QTreeWidgetItem *PropertiesPane::group(const QString &name)
+{
+    auto *g = new QTreeWidgetItem(m_grid);
+    g->setText(0, name);
+    g->setFirstColumnSpanned(true);
+    QFont f = g->font(0);
+    f.setBold(true);
+    g->setFont(0, f);
+    g->setExpanded(true);
+    return g;
+}
+
+QTreeWidgetItem *PropertiesPane::row(QTreeWidgetItem *g, const QString &name, const QString &value)
+{
+    auto *it = new QTreeWidgetItem(g);
+    it->setText(0, name);
+    it->setText(1, value);
+    it->setForeground(0, Theme::textMuted());
+    it->setToolTip(0, name);
+    it->setSizeHint(0, QSize(0, 24));
+    return it;
+}
+
+void PropertiesPane::rowWidget(QTreeWidgetItem *g, const QString &name, QWidget *w)
+{
+    auto *it = row(g, name, QString());
+    w->setFixedHeight(22);
+    m_grid->setItemWidget(it, 1, w);
+}
+
+void PropertiesPane::rebuild()
+{
+    m_grid->clear();
+    if (!m_view) {
+        m_title->setText(tr("Properties"));
+        return;
+    }
+    const auto sel = m_view->selectedAnnotInfos();
+    AnnotKind k;
+    bool ok;
+    const AnnotStyle s = currentStyle(m_view, &k, &ok);
+
+    if (!ok) {
+        // Nothing selected, no comment tool: the document, as PDF-XChange shows the active tool's properties.
+        m_title->setText(tr("Properties"));
+        QTreeWidgetItem *g = group(tr("Document"));
+        if (DocPtr d = m_view->document()) {
+            row(g, tr("File"), QFileInfo(d->path()).fileName())->setToolTip(1, d->path());
+            row(g, tr("Pages"), QString::number(d->pageCount()));
+            const QSizeF ps = d->pageSize(m_view->currentPage());
+            row(g, tr("Page size"), QStringLiteral("%1 x %2 mm").arg(ps.width() * 25.4 / 72, 0, 'f', 0).arg(ps.height() * 25.4 / 72, 0, 'f', 0));
+            row(g, tr("File size"), QStringLiteral("%1 MB").arg(QFileInfo(d->path()).size() / 1048576.0, 0, 'f', 1));
+            row(g, tr("Comments"), QString::number(d->annotations(m_view->currentPage()).size()) + tr(" on this page"));
+        }
+        return;
+    }
+    m_title->setText(sel.isEmpty() ? tr("%1 Tool Properties").arg(annotKindName(k)) : tr("%1 Properties").arg(annotKindName(k)));
+
+    // General
+    QTreeWidgetItem *g = group(tr("General"));
+    if (sel.size() == 1) {
+        const AnnotInfo &a = sel.first();
+        auto *subject = new QLineEdit(a.subject);
+        auto *author = new QLineEdit(a.author);
+        connect(subject, &QLineEdit::editingFinished, this, [this, subject] { m_subject = subject->text(); applyMeta(); });
+        connect(author, &QLineEdit::editingFinished, this, [this, author] { m_author = author->text(); applyMeta(); });
+        m_subject = a.subject;
+        m_author = a.author;
+        m_text = a.contents;
+        m_status = a.status;
+        rowWidget(g, tr("Subject"), subject);
+        rowWidget(g, tr("Author"), author);
+        row(g, tr("Created"), a.created.isValid() ? a.created.toString(QStringLiteral("dd/MM/yyyy HH:mm")) : tr("<Not set>"));
+        row(g, tr("Modified"), a.modified.isValid() ? a.modified.toString(QStringLiteral("dd/MM/yyyy HH:mm")) : tr("<Not set>"));
+        auto *locked = new QComboBox;
+        locked->addItems({ tr("No"), tr("Yes") });
+        locked->setCurrentIndex(a.locked ? 1 : 0);
+        connect(locked, qOverload<int>(&QComboBox::activated), this, [this](int i) { m_view->lockSelectedAnnots(i == 1); });
+        rowWidget(g, tr("Locked"), locked);
+        auto *status = new QComboBox;
+        status->addItems({ tr("None"), tr("Accepted"), tr("Rejected"), tr("Cancelled"), tr("Completed") });
+        const int si = status->findText(a.status, Qt::MatchFixedString);
+        status->setCurrentIndex(si < 0 ? 0 : si);
+        connect(status, qOverload<int>(&QComboBox::activated), this, [this, status](int i) {
+            m_status = i == 0 ? QStringLiteral("None") : status->currentText();
+            applyMeta();
+        });
+        rowWidget(g, tr("Review status"), status);
+        if (a.kind == AnnotKind::Note || a.kind == AnnotKind::TextBox || a.kind == AnnotKind::Typewriter
+            || a.kind == AnnotKind::Callout || !a.contents.isEmpty()) {
+            auto *text = new QLineEdit(a.contents);
+            connect(text, &QLineEdit::textEdited, this, [this](const QString &t) { m_text = t; m_textTimer.start(); });
+            rowWidget(g, tr("Contents"), text);
+        }
+    } else if (sel.size() > 1) {
+        row(g, tr("Selected"), tr("%1 comments").arg(sel.size()));
+    } else {
+        row(g, tr("Tool"), annotKindName(k));
+        row(g, tr("Keep selected"), m_view->keepTool() ? tr("Yes") : tr("No"));
+    }
+
+    // Style
+    QTreeWidgetItem *st = group(tr("Style"));
+    auto *strokeBtn = new ColorButton(false, s.color.isValid() ? s.color.name().toUpper() : QString());
+    strokeBtn->setColor(s.color);
+    connect(strokeBtn, &ColorButton::picked, this, [this](const QColor &c) { AnnotStyle x; x.color = c; edit(x, StyleColor); });
+    rowWidget(st, hasFont(k) ? tr("Text Color") : tr("Stroke Color"), strokeBtn);
+    if (hasFill(k)) {
+        auto *fillBtn = new ColorButton(true, s.fill.isValid() ? s.fill.name().toUpper() : tr("None"));
+        fillBtn->setColor(s.fill);
+        connect(fillBtn, &ColorButton::picked, this, [this](const QColor &c) { AnnotStyle x; x.fill = c; edit(x, StyleFill); });
+        rowWidget(st, tr("Fill Color"), fillBtn);
+    }
+    if (hasStroke(k)) {
+        auto *style = new QComboBox;
+        style->addItems({ tr("Solid"), tr("Dashed"), tr("Dotted") });
+        style->setCurrentIndex(qBound(0, s.dash, 2));
+        const double wv = s.width;
+        connect(style, qOverload<int>(&QComboBox::activated), this, [this, wv](int i) { AnnotStyle x; x.dash = i; x.width = wv; edit(x, StyleDash); });
+        rowWidget(st, tr("Border Style"), style);
+        auto *w = new QDoubleSpinBox;
+        w->setRange(0, 72);
+        w->setDecimals(1);
+        w->setSingleStep(0.5);
+        w->setSuffix(tr(" pt"));
+        w->setValue(s.width);
+        connect(w, &QDoubleSpinBox::editingFinished, this, [this, w] { AnnotStyle x; x.width = w->value(); edit(x, StyleWidth); });
+        rowWidget(st, tr("Border Width"), w);
+    }
+    auto *op = new QSpinBox;
+    op->setRange(0, 100);
+    op->setSuffix(QStringLiteral(" %"));
+    op->setValue(qRound(s.opacity * 100));
+    connect(op, &QSpinBox::editingFinished, this, [this, op] { AnnotStyle x; x.opacity = op->value() / 100.0; edit(x, StyleOpacity); });
+    rowWidget(st, tr("Opacity"), op);
+    if (hasCloud(k)) {
+        auto *c = new QComboBox;
+        c->addItems({ tr("None"), tr("Cloudy") });
+        c->setCurrentIndex(s.cloud > 0 ? 1 : 0);
+        connect(c, qOverload<int>(&QComboBox::activated), this, [this](int i) { AnnotStyle x; x.cloud = i ? 1 : 0; edit(x, StyleCloud); });
+        rowWidget(st, tr("Border Effect"), c);
+    }
+    if (hasEnds(k)) {
+        QTreeWidgetItem *le = group(tr("Line Endings"));
+        auto *a = new QComboBox;
+        auto *b = new QComboBox;
+        a->addItems(kEndNames);
+        b->addItems(kEndNames);
+        a->setCurrentIndex(qBound(0, s.startEnd, 9));
+        b->setCurrentIndex(qBound(0, s.endEnd, 9));
+        auto ends = [this, a, b] { AnnotStyle x; x.startEnd = a->currentIndex(); x.endEnd = b->currentIndex(); edit(x, StyleEnds); };
+        connect(a, qOverload<int>(&QComboBox::activated), this, ends);
+        connect(b, qOverload<int>(&QComboBox::activated), this, ends);
+        rowWidget(le, tr("Start"), a);
+        rowWidget(le, tr("End"), b);
+    }
+    if (hasFont(k)) {
+        QTreeWidgetItem *tx = group(tr("Text"));
+        auto *fs = new QDoubleSpinBox;
+        fs->setRange(4, 144);
+        fs->setSuffix(tr(" pt"));
+        fs->setValue(s.fontSize);
+        const QColor col = s.color;
+        connect(fs, &QDoubleSpinBox::editingFinished, this, [this, fs, col] { AnnotStyle x; x.fontSize = fs->value(); x.color = col; edit(x, StyleFont); });
+        rowWidget(tx, tr("Font Size"), fs);
+        auto *al = new QComboBox;
+        al->addItems({ tr("Left"), tr("Centre"), tr("Right") });
+        al->setCurrentIndex(qBound(0, s.align, 2));
+        const double fsv = s.fontSize;
+        connect(al, qOverload<int>(&QComboBox::activated), this, [this, fsv, col](int i) { AnnotStyle x; x.align = i; x.fontSize = fsv; x.color = col; edit(x, StyleFont); });
+        rowWidget(tx, tr("Alignment"), al);
+    }
+    if (sel.size() == 1) {
+        auto *def = new QPushButton(tr("Set as Default"));
+        connect(def, &QPushButton::clicked, this, [this] {
+            const auto sl = m_view->selectedAnnotInfos();
+            if (!sl.isEmpty())
+                PageView::setDefaultStyle(sl.first().kind, sl.first().style);
+        });
+        rowWidget(st, tr("Tool default"), def);
+    }
+}
+
+void PropertiesPane::edit(const AnnotStyle &s, int fields)
+{
+    m_editing = true;
+    applyCommentStyle(m_view, s, fields);
+    m_editing = false;
+    QTimer::singleShot(0, this, &PropertiesPane::rebuild);
+}
+
+void PropertiesPane::applyMeta()
+{
+    if (!m_view)
         return;
     const auto sel = m_view->selectedAnnotInfos();
     if (sel.size() != 1)
         return;
     const AnnotInfo &a = sel.first();
-    const QString text = m_text->toPlainText();
-    const QString status = m_status->currentIndex() == 0 ? QString() : m_status->currentText();
-    if (text == a.contents && m_author->text() == a.author && m_subject->text() == a.subject
-        && status.compare(a.status, Qt::CaseInsensitive) == 0)
+    if (m_text == a.contents && m_author == a.author && m_subject == a.subject
+        && (m_status.isEmpty() || m_status.compare(a.status, Qt::CaseInsensitive) == 0))
         return;
-    DocPtr d = m_view->document();
-    if (d)
-        d->setAnnotText(a.page, a.obj, text, m_author->text(), m_subject->text(),
-                        status.isEmpty() && a.status.isEmpty() ? QString() : (status.isEmpty() ? QStringLiteral("None") : status));
+    m_editing = true;
+    if (DocPtr d = m_view->document())
+        d->setAnnotText(a.page, a.obj, m_text, m_author, m_subject,
+                        m_status.isEmpty() || m_status.compare(a.status, Qt::CaseInsensitive) == 0 ? QString() : m_status);
+    m_editing = false;
 }
 
 // ---------------------------------------------------------------------------- CommentsPane

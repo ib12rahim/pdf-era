@@ -13,6 +13,8 @@
 #include <QPlainTextEdit>
 #include <QSettings>
 #include <QTest>
+#include <QTabBar>
+#include <QAction>
 #include <cstdio>
 
 using namespace era;
@@ -185,13 +187,36 @@ int main(int argc, char **argv)
     // 9. Save (Ctrl+S) and reopen.
     QTest::qWait(400);
     vp->grab().save(out + QStringLiteral("/02_comments.png"));
-    if (auto *rb = w.findChild<Ribbon *>())
-        rb->setCurrentTab(1);
+    auto *rb = w.findChild<Ribbon *>();
+    if (rb)
+        rb->setCurrentTab(2);
     for (const auto &a : v->document()->annotations(0))
         if (a.kind == AnnotKind::Cloud)
             v->selectAnnots(0, { a.obj });
     QTest::qWait(300);
     w.grab().save(out + QStringLiteral("/03_window.png"));
+    check(rb && rb->contextTabVisible(), "Format tab shows while a comment is selected");
+    if (rb)
+        rb->setCurrentTab(rb->contextTabIndex());
+    QTest::qWait(200);
+    w.grab().save(out + QStringLiteral("/04_format_tab.png"));
+    v->clearAnnotSelection();
+    QTest::qWait(100);
+    check(rb && !rb->contextTabVisible(), "Format tab hides when nothing is selected");
+    if (rb)
+        rb->setCurrentTab(0);
+    QTest::qWait(200);
+    w.grab().save(out + QStringLiteral("/05_home.png"));
+    for (QAction *a : w.findChildren<QAction *>())
+        if (a->text() == QLatin1String("Dark / Light")) {
+            a->trigger();
+            QTest::qWait(300);
+            w.grab().save(out + QStringLiteral("/06_light.png"));
+            a->trigger();
+            break;
+        }
+    if (auto *pt = w.findChild<QTabBar *>(QStringLiteral("PaneTabs")))
+        printf("pane tabs: %d visible=%d geom=%d,%d %dx%d\n", pt->count(), pt->isVisible(), pt->x(), pt->y(), pt->width(), pt->height());
     QTest::keyClick(&w, Qt::Key_S, Qt::ControlModifier);
     QTest::qWait(100);
     check(!v->document()->isModified(), "Ctrl+S saves");

@@ -1,4 +1,4 @@
-// PDF ERA - colour palette and style sheet (Foxit-like dark and light themes).
+// PDF ERA - colour palette and style sheet (PDF-XChange-like dark and light themes).
 #pragma once
 
 #include <QColor>
@@ -21,11 +21,13 @@ public:
     static QColor canvas();        // area around pages
     static QColor text();
     static QColor textMuted();
-    static QColor accent();        // violet
+    static QColor accent();        // blue
     static QColor accentStrong();
     static QColor border();
     static QColor input();
     static QColor icon();          // icon stroke colour
+    static QColor pane();          // pane bodies
+    static QColor title();         // title / tab row
     static QColor searchHighlight();
     static QColor activeSearchHighlight();
     static QColor textSelection();
