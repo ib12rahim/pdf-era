@@ -226,6 +226,14 @@ jobs:
           Check ($o -match 'TOTAL [1-9]') "OCR instrument bubble PIT-603"
           $o = & $cli search dist/scan_OCR.pdf "P-2000??" 2>&1 | Out-String; Write-Host $o
           Check ($o -match 'TOTAL [1-9]') "OCR vertical text searchable"
+          # CAD-lettered bubbles (TIT was read as LLL, TI as T): every tag must be found as a phrase.
+          $o = & $cli ocr tests/data/bubbles.pdf dist/bubbles_OCR.pdf --lang eng --mode drawing --tessdata dist/PDF-ERA/tessdata 2>&1 | Out-String; Write-Host $o
+          foreach ($tag in @("PIT 002", "PI 002", "TIT 002", "TI 002", "TIT 003", "FIT 003", "FI 003", "FY 003", "FQI 003", "HV 0311", "PIT 003")) {
+            $o = & $cli search dist/bubbles_OCR.pdf $tag 2>&1 | Out-String
+            Check ($o -match 'TOTAL 1') "OCR bubble $tag"
+          }
+          $o = & $cli search dist/bubbles_OCR.pdf "LLL" 2>&1 | Out-String
+          Check ($o -match 'TOTAL 0') "no LLL reading"
           Stop-Transcript | Out-Null
           if ($failed) { exit 1 }
 

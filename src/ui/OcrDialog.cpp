@@ -107,6 +107,10 @@ OcrDialog::OcrDialog(int pageCount, int currentPage, const QString &tessdata, QW
         const bool drawing = m_mode->currentData().toInt() == int(OcrOptions::Drawing);
         m_rotated->setEnabled(drawing);
         m_lines->setEnabled(drawing);
+        // Drawings keep their real text (notes, title block) and get the drawn lettering read around it.
+        m_skip->setText(drawing ? tr("Skip pages already read by PDF ERA") : tr("Skip pages that already contain text"));
+        m_skip->setToolTip(drawing ? tr("Text the drawing already has is kept; only lettering drawn as lines is read.")
+                                   : QString());
     };
     updateMode();
     connect(m_mode, &QComboBox::currentIndexChanged, this, updateMode);

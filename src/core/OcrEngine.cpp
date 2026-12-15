@@ -797,11 +797,322 @@ QStringList OcrEngine::availableLanguages(const QString &tessdata)
     return out;
 }
 
+
+// ---------------------------------------------------------------------------- bubble glyph reading
+
+// A row of a bubble read glyph by glyph: Tesseract reads tight monoline CAD lettering as a word poorly
+// (TIT -> LLL, TI -> T: the bare I stroke merges with its neighbours or vanishes), but it reads each
+// letter well on its own. Rows and glyphs are found from the dark pixels of the masked bubble image.
+struct GlyphRow {
+    QRect box;
+    QString text;
+    double conf = 0;
+    int glyphs = 0;
+};
+
+static bool isFunctionCode(const QString &t)
+{
+    // Common ISA 5.1 identifications on P&IDs (first letter = measured variable, then readout / function).
+    static const QSet<QString> codes = [] {
+        QSet<QString> s;
+        const char *list[] = {
+            "PI", "PT", "PIT", "PE", "PG", "PCV", "PSV", "PSE", "PSH", "PSL", "PSHH", "PSLL", "PDI", "PDIT", "PDT",
+            "PDG", "PDS", "PIC", "PY", "PZT", "PZE", "PV", "PCE", "PK", "PR", "PRC", "PAH", "PAL",
+            "TI", "TT", "TIT", "TE", "TW", "TG", "TCV", "TSH", "TSL", "TSHH", "TSLL", "TIC", "TY", "TZT", "TZE", "TV",
+            "TR", "TAH", "TAL", "TDI", "TDT",
+            "FI", "FT", "FIT", "FE", "FG", "FCV", "FQI", "FQIT", "FQ", "FY", "FO", "FIC", "FSL", "FSH", "FV", "FZT",
+            "FR", "FAL", "FAH", "FX",
+            "LI", "LT", "LIT", "LG", "LCV", "LSH", "LSL", "LSHH", "LSLL", "LIC", "LY", "LZT", "LE", "LV", "LAH", "LAL",
+            "AI", "AT", "AIT", "AE", "AIC", "AY", "AV", "AAH", "AAL", "AR",
+            "HV", "HS", "HC", "HY", "HIC", "HSS", "HCV", "HZ",
+            "XV", "XY", "XS", "XI", "XL", "XA", "XZV",
+            "SDV", "BDV", "ESDV", "MOV", "ROV", "RO", "SV", "SSV", "BV",
+            "ZSO", "ZSC", "ZS", "ZT", "ZI", "ZIT", "ZE", "ZSH", "ZSL", "ZY", "ZV", "ZZ",
+            "YI", "YS", "YL", "YC", "YY", "UV", "US", "UY", "UA", "UI", "KS", "KY", "KI", "JI", "JT", "JE",
+            "EI", "ET", "EE", "II", "IT", "WI", "WT", "WIT", "WE", "VT", "VE", "VI", "VIT", "VSH", "VS", "VY",
+            "GD", "GT", "GI", "GDT", "BE", "BS", "BI", "BG", "BSH", "BSL", "BX", "QI", "QT", "QE", "MI", "MT", "MV",
+            "NI", "NT", "OI", "CI", "CT", "CE", "SI", "ST", "SE", "SIT", "SC", "SY", "DI", "DT", "RV", "RI", "RT",
+        };
+        for (const char *c : list)
+            s.insert(QString::fromLatin1(c));
+        return s;
+    }();
+    return codes.contains(t);
+}
+
+static QVector<GlyphRow> readBubbleGlyphs(tesseract::TessBaseAPI *api, const std::vector<uint8_t> &img, int bw, int bh,
+                                          int D, int dpi)
+{
+    QVector<GlyphRow> rows;
+    const size_t N = size_t(bw) * bh;
+    std::vector<uint8_t> ink(N);
+    for (size_t i = 0; i < N; ++i)
+        ink[i] = img[i] < 160 ? 1 : 0;
+    // Stroke width: the median horizontal run of ink.
+    std::vector<int> runs;
+    for (int y = 0; y < bh; ++y)
+        for (int x = 0; x < bw;) {
+            if (!ink[size_t(y) * bw + x]) { ++x; continue; }
+            int e = x;
+            while (e < bw && ink[size_t(y) * bw + e])
+                ++e;
+            runs.push_back(e - x);
+            x = e;
+        }
+    if (runs.empty())
+        return rows;
+    std::nth_element(runs.begin(), runs.begin() + runs.size() / 2, runs.end());
+    const int sw = runs[runs.size() / 2];
+    // Thin the strokes by about a third of their width: letters printed touching (CAD fonts are kerned
+    // tight and plotted with wide pens) come apart, while each letter stays in one piece.
+    const int er = qMax(1, qRound(sw * 0.3));
+    std::vector<uint8_t> thin = ink, tmp(N);
+    for (int it = 0; it < er; ++it) {
+        for (int y = 0; y < bh; ++y)
+            for (int x = 0; x < bw; ++x) {
+                uint8_t v = thin[size_t(y) * bw + x];
+                if (v)
+                    for (int j = -1; j <= 1 && v; ++j)
+                        for (int k = -1; k <= 1 && v; ++k) {
+                            const int nx = x + k, ny = y + j;
+                            if (nx < 0 || ny < 0 || nx >= bw || ny >= bh || !thin[size_t(ny) * bw + nx])
+                                v = 0;
+                        }
+                tmp[size_t(y) * bw + x] = v;
+            }
+        thin.swap(tmp);
+    }
+    // Rows: bands of the horizontal projection of the original ink.
+    QVector<QPair<int, int>> bands;
+    for (int y = 0; y < bh;) {
+        int cnt = 0;
+        for (int x = 0; x < bw; ++x)
+            cnt += ink[size_t(y) * bw + x];
+        if (!cnt) { ++y; continue; }
+        int e = y + 1;
+        for (; e < bh; ++e) {
+            int c2 = 0;
+            for (int x = 0; x < bw; ++x)
+                c2 += ink[size_t(e) * bw + x];
+            if (!c2)
+                break;
+        }
+        if (!bands.isEmpty() && y - bands.last().second < D * 0.03)
+            bands.last().second = e;
+        else
+            bands.append({ y, e });
+        y = e;
+    }
+    struct RowGlyphs { int top, h; QVector<QRect> glyphs; };
+    QVector<RowGlyphs> found;
+    for (const auto &band : bands) {
+        const int h = band.second - band.first;
+        if (h < D * 0.10 || h > D * 0.45)
+            continue;
+        // Glyphs: components of the thinned ink inside the band.
+        std::vector<int> lab(size_t(bw) * h, -1);
+        QVector<QRect> boxes;
+        std::vector<int> stack;
+        for (int y = 0; y < h; ++y)
+            for (int x = 0; x < bw; ++x) {
+                const size_t i0 = size_t(y) * bw + x;
+                if (lab[i0] >= 0 || !thin[size_t(band.first + y) * bw + x])
+                    continue;
+                QRect r(x, y, 1, 1);
+                int n = 0;
+                stack.assign(1, int(i0));
+                lab[i0] = 1;
+                while (!stack.empty()) {
+                    const int i = stack.back();
+                    stack.pop_back();
+                    ++n;
+                    const int px = i % bw, py = i / bw;
+                    r |= QRect(px, py, 1, 1);
+                    for (int j = -1; j <= 1; ++j)
+                        for (int k = -1; k <= 1; ++k) {
+                            const int nx = px + k, ny = py + j;
+                            if (nx < 0 || ny < 0 || nx >= bw || ny >= h)
+                                continue;
+                            const size_t ni = size_t(ny) * bw + nx;
+                            if (lab[ni] < 0 && thin[size_t(band.first + ny) * bw + nx]) {
+                                lab[ni] = 1;
+                                stack.push_back(int(ni));
+                            }
+                        }
+                }
+                if (r.height() < h * 0.25 && r.width() < h * 0.25)
+                    continue; // a speck
+                boxes << r.adjusted(-er, 0, er, 0);
+            }
+        std::sort(boxes.begin(), boxes.end(), [](const QRect &a, const QRect &b) { return a.left() < b.left(); });
+        QVector<QRect> glyphs;
+        for (const QRect &r : boxes) {
+            if (!glyphs.isEmpty()) {
+                QRect &g = glyphs.last();
+                const int ov = qMin(g.right(), r.right()) - qMax(g.left(), r.left());
+                if (ov > 0.5 * qMin(g.width(), r.width())) {
+                    g |= r; // parts of one glyph
+                    continue;
+                }
+            }
+            glyphs << r;
+        }
+        // Letters still joined after thinning (FY): split a too-wide glyph at its thinnest columns.
+        QVector<QRect> split;
+        for (const QRect &g : glyphs) {
+            const int k = g.width() > h * 0.95 ? qMax(2, qRound(g.width() / (h * 0.62))) : 1;
+            if (k == 1) {
+                split << g;
+                continue;
+            }
+            int left = g.left();
+            for (int part = 1; part < k; ++part) {
+                const int want = g.left() + g.width() * part / k;
+                int best = want, bestInk = INT_MAX;
+                for (int x = want - g.width() / (3 * k); x <= want + g.width() / (3 * k); ++x) {
+                    int c = 0;
+                    for (int y = g.top(); y <= g.bottom(); ++y)
+                        c += thin[size_t(band.first + y) * bw + qBound(0, x, bw - 1)];
+                    if (c < bestInk) {
+                        bestInk = c;
+                        best = x;
+                    }
+                }
+                split << QRect(left, g.top(), best - left, g.height());
+                left = best;
+            }
+            split << QRect(left, g.top(), g.right() - left + 1, g.height());
+        }
+        if (split.isEmpty() || split.size() > 8)
+            continue;
+        found.append({ band.first, h, split });
+    }
+    // Roles: two rows = letters / number; three = area / letters / number.
+    const int letterRow = found.size() == 3 ? 1 : (found.size() == 2 ? 0 : -1);
+    for (int ri = 0; ri < found.size(); ++ri) {
+        const RowGlyphs &rg = found[ri];
+        const int h = rg.h;
+        const bool letters = ri == letterRow;
+        GlyphRow row;
+        row.box = QRect(rg.glyphs.first().left(), rg.top, rg.glyphs.last().right() - rg.glyphs.first().left() + 1, h);
+        row.glyphs = rg.glyphs.size();
+        double confSum = 0;
+        for (int gi = 0; gi < rg.glyphs.size(); ++gi) {
+            const QRect g = rg.glyphs[gi];
+            QString ch;
+            double conf = 0;
+            if (g.height() < h * 0.3 && g.width() > g.height() * 2) {
+                ch = QStringLiteral("-");
+                conf = 90;
+            } else if (g.width() - 2 * er < h * 0.22) {
+                ch = letters ? QStringLiteral("I") : QStringLiteral("1"); // a bare stroke
+                conf = 90;
+            } else {
+                // The glyph alone on a white canvas: only its own columns of the original ink.
+                const int x0 = qMax(0, g.left()), x1 = qMin(bw - 1, g.right());
+                const int cw = (x1 - x0 + 1) + h, chh = h * 2;
+                std::vector<uint8_t> canvas(size_t(cw) * chh, 255);
+                const int ox = h / 2, oy = h / 2;
+                for (int y = 0; y < h; ++y)
+                    for (int x = x0; x <= x1; ++x)
+                        if (ink[size_t(rg.top + y) * bw + x])
+                            canvas[size_t(oy + y) * cw + ox + (x - x0)] = 0;
+                auto read = [&](const char *wl, QString *out, double *c) {
+                    api->SetVariable("tessedit_char_whitelist", wl);
+                    api->SetPageSegMode(tesseract::PSM_SINGLE_CHAR);
+                    api->SetImage(canvas.data(), cw, chh, 1, cw);
+                    api->SetSourceResolution(dpi);
+                    *c = -1;
+                    if (api->Recognize(nullptr) != 0)
+                        return;
+                    std::unique_ptr<tesseract::ResultIterator> it(api->GetIterator());
+                    if (!it)
+                        return;
+                    std::unique_ptr<char[]> t(it->GetUTF8Text(tesseract::RIL_SYMBOL));
+                    if (t && t[0]) {
+                        *out = QString::fromUtf8(t.get()).trimmed().left(1);
+                        *c = it->Confidence(tesseract::RIL_SYMBOL);
+                    }
+                };
+                if (letters) {
+                    read("ABCDEFGHIJKLMNOPQRSTUVWXYZ", &ch, &conf);
+                } else if (ri == found.size() - 1 && gi == rg.glyphs.size() - 1 && gi >= 2) {
+                    // The last character of a loop number may be a suffix letter (0014A).
+                    QString d, l;
+                    double dc, lc;
+                    read("0123456789", &d, &dc);
+                    read("ACEFHJKMNPRTUVWXY", &l, &lc);
+                    ch = (lc > dc + 15) ? l : d;
+                    conf = qMax(dc, lc);
+                } else {
+                    read("0123456789", &ch, &conf);
+                }
+            }
+            row.text += ch.isEmpty() ? QStringLiteral("?") : ch;
+            confSum += qMax(0.0, conf);
+        }
+        row.conf = confSum / qMax(1, int(row.text.size()));
+        // The whole row again with the glyphs set apart: LSTM reads a spaced word better than lone
+        // characters (it returns nothing for some single P, R or B glyphs). Used where the two agree on
+        // the number of characters: it fills the gaps and settles disagreements by confidence.
+        {
+            const int gap = h / 2;
+            int cw = gap;
+            for (const QRect &g : rg.glyphs)
+                cw += g.width() + gap;
+            const int chh = h * 2;
+            std::vector<uint8_t> canvas(size_t(cw) * chh, 255);
+            int ox = gap;
+            for (const QRect &g : rg.glyphs) {
+                for (int y = 0; y < h; ++y)
+                    for (int x = qMax(0, g.left()); x <= qMin(bw - 1, g.right()); ++x)
+                        if (ink[size_t(rg.top + y) * bw + x])
+                            canvas[size_t(h / 2 + y) * cw + ox + (x - g.left())] = 0;
+                ox += g.width() + gap;
+            }
+            api->SetVariable("tessedit_char_whitelist", letters ? "ABCDEFGHIJKLMNOPQRSTUVWXYZ" : "0123456789ACEFHJKMNPRTUVWXY");
+            api->SetPageSegMode(tesseract::PSM_SINGLE_LINE);
+            api->SetImage(canvas.data(), cw, chh, 1, cw);
+            api->SetSourceResolution(dpi);
+            if (api->Recognize(nullptr) == 0) {
+                std::unique_ptr<tesseract::ResultIterator> it(api->GetIterator());
+                QString spaced;
+                QVector<double> confs;
+                if (it) {
+                    do {
+                        std::unique_ptr<char[]> t(it->GetUTF8Text(tesseract::RIL_SYMBOL));
+                        if (t && t[0]) {
+                            const QString c = QString::fromUtf8(t.get()).trimmed();
+                            if (!c.isEmpty()) {
+                                spaced += c.left(1);
+                                confs << it->Confidence(tesseract::RIL_SYMBOL);
+                            }
+                        }
+                    } while (it->Next(tesseract::RIL_SYMBOL));
+                }
+                if (spaced.size() == row.text.size()) {
+                    QString merged = row.text;
+                    for (int i = 0; i < merged.size(); ++i)
+                        if (merged[i] == QLatin1Char('?') || (merged[i] != spaced[i] && confs[i] > 85
+                                                               && merged[i] != QLatin1Char('I') && merged[i] != QLatin1Char('1')))
+                            merged[i] = spaced[i];
+                    row.text = merged;
+                }
+            }
+        }
+        rows << row;
+    }
+    api->SetVariable("tessedit_char_whitelist", "");
+    return rows;
+}
+
 static QVector<OcrWord> recognizeWithSession(TessSession &s, fz_context *ctx, fz_document *doc, int pageNo,
                                              const OcrOptions &o, const std::atomic<bool> *cancel, QString *error,
                                              const std::function<void(int)> &pct)
 {
     QVector<OcrWord> result;
+    QString existingText;
+    QVector<QPolygonF> existingQuads;
     fz_page *page = nullptr;
     fz_display_list *list = nullptr;
     fz_device *ldev = nullptr;
@@ -814,6 +1125,8 @@ static QVector<OcrWord> recognizeWithSession(TessSession &s, fz_context *ctx, fz
     {
         page = fz_load_page(ctx, doc, pageNo);
         bounds = fz_bound_page(ctx, page);
+        // Text the page already has (vector drawings carry some): OCR does not write it a second time.
+        extractPageContentText(ctx, page, &existingText, &existingQuads, nullptr);
         list = fz_new_display_list(ctx, bounds);
         ldev = fz_new_list_device(ctx, list);
         fz_run_page_contents(ctx, page, ldev, fz_identity, nullptr);
@@ -1145,20 +1458,77 @@ static QVector<OcrWord> recognizeWithSession(TessSession &s, fz_context *ctx, fz
                         }
                     }
                     s.api->SetVariable("tessedit_char_whitelist", "");
+                    // Second reading, glyph by glyph; the two are combined row by row below.
+                    const QVector<GlyphRow> grows = readBubbleGlyphs(s.api, bbuf, bw, bh, D, qRound(z * 72));
 #ifdef ERA_OCR_DEBUG_BUILD
-                    if (qEnvironmentVariableIsSet("ERA_OCR_DEBUG"))
-                        qWarning("bubble-raw '%s' at %.1f,%.1f", qPrintable(rows.join(QLatin1Char('/'))), pr.center().x(), pr.center().y());
+                    if (qEnvironmentVariableIsSet("ERA_OCR_DEBUG")) {
+                        QStringList g;
+                        for (const GlyphRow &r : grows)
+                            g << r.text;
+                        qWarning("bubble-raw '%s' glyphs '%s' at %.1f,%.1f", qPrintable(rows.join(QLatin1Char('/'))),
+                                 qPrintable(g.join(QLatin1Char('/'))), pr.center().x(), pr.center().y());
+                    }
 #endif
-                    if (rows.size() < 2 || rows.size() > 3)
-                        continue;
-                    rows = fixBubbleRows(rows);
                     static const QRegularExpression letters(QStringLiteral("^[A-Z]{1,5}$"));
-                    static const QRegularExpression number(QStringLiteral("^\\d{1,6}[A-Z]?$"));
+                    static const QRegularExpression number(QStringLiteral("^\\d{2,6}[A-Z]?$")); // loop numbers have 2+ digits
+                    double conf = 0;
+                    const bool blockShape = rows.size() >= 2 && rows.size() <= 3;
+                    const bool glyphShape = grows.size() >= 2 && grows.size() <= 3;
+                    if (glyphShape && (!blockShape || rows.size() == grows.size())) {
+                        QStringList g;
+                        for (const GlyphRow &r : grows)
+                            g << r.text;
+                        g = fixBubbleRows(g);
+                        const QStringList b = blockShape ? fixBubbleRows(rows) : QStringList();
+                        const int letterRow = grows.size() == 3 ? 1 : 0;
+                        QStringList pick;
+                        QVector<QRectF> boxes;
+                        double cs = 0;
+                        for (int k = 0; k < grows.size(); ++k) {
+                            const QString bt = b.value(k);
+                            QString t = bt;
+                            if (k == letterRow) {
+                                // Function letters: the word reading when it is an ISA code; otherwise the glyph
+                                // reading, which keeps bare I strokes that the word reading drops or merges
+                                // (TIT read as LLL, TI as T).
+                                const bool glyphOk = !g[k].contains(QLatin1Char('?'));
+                                if (glyphOk && !isFunctionCode(bt)
+                                    && (isFunctionCode(g[k]) || bt.isEmpty() || !letters.match(bt).hasMatch()))
+                                    t = g[k];
+                                // The word reading lost a letter (FQI read as FQ, TIT as TT): every glyph is
+                                // counted, so a valid code with one letter per glyph wins.
+                                else if (glyphOk && isFunctionCode(g[k]) && g[k].size() == grows[k].glyphs
+                                         && bt.size() != grows[k].glyphs)
+                                    t = g[k];
+                            } else if (!number.match(bt).hasMatch() && number.match(g[k]).hasMatch()) {
+                                t = g[k]; // digits: the word reading unless it failed
+                            }
+                            pick << t;
+                            const QRect gb = grows[k].box;
+                            boxes << QRectF(pr.x() + (gb.x() - pad) / z, pr.y() + (gb.y() - pad) / z, gb.width() / z,
+                                            gb.height() / z);
+                            cs += grows[k].conf;
+                        }
+                        if (blockShape) {
+                            conf = confSum / rows.size();
+                            if (pick != b) // a row came from the glyph reading
+                                conf = qMax(conf, cs / grows.size());
+                            rowBoxes = blockShape && rowBoxes.size() == pick.size() ? rowBoxes : boxes;
+                        } else {
+                            conf = cs / grows.size();
+                            rowBoxes = boxes;
+                        }
+                        rows = pick;
+                    } else {
+                        if (!blockShape)
+                            continue;
+                        rows = fixBubbleRows(rows);
+                        conf = confSum / rows.size();
+                    }
                     const int li = rows.size() == 3 ? 1 : 0;
                     if (!letters.match(rows[li]).hasMatch() || !number.match(rows.last()).hasMatch()
                         || (rows.size() == 3 && !number.match(rows[0]).hasMatch()))
                         continue;
-                    const double conf = confSum / rows.size();
                     if (conf < 25)
                         continue;
 #ifdef ERA_OCR_DEBUG_BUILD
@@ -1166,18 +1536,22 @@ static QVector<OcrWord> recognizeWithSession(TessSession &s, fz_context *ctx, fz
                         qWarning("bubble conf=%.0f '%s' at %.1f,%.1f d=%.1f", conf, qPrintable(rows.join(QLatin1Char('/'))),
                                  pr.center().x(), pr.center().y(), pr.width());
 #endif
-                    // Each row is written where it is printed, so a search highlight sits on the text; the rows
-                    // are written one after another, so "240 PIT 214" still reads as one phrase.
+                    // The tag is written as one phrase over the bubble's lettering ("PIT 002", "240 PIT 214").
+                    // Viewers that rebuild lines from positions (PDF-XChange, Edge) would otherwise join each row
+                    // with the row of a neighbouring bubble at the same height, and "PIT 002" would not be
+                    // found; one phrase also gives one highlight that covers the tag.
                     ++bubbleGroup;
-                    for (int k = 0; k < rows.size(); ++k) {
-                        const QRectF r = rowBoxes[k];
+                    QRectF area;
+                    for (const QRectF &r : std::as_const(rowBoxes))
+                        area |= r;
+                    {
                         Candidate c;
-                        c.w.text = rows[k];
-                        c.w.quad = QPolygonF({ r.topLeft(), r.topRight(), r.bottomRight(), r.bottomLeft() });
+                        c.w.text = rows.join(QLatin1Char(' '));
+                        c.w.quad = QPolygonF({ area.topLeft(), area.topRight(), area.bottomRight(), area.bottomLeft() });
                         c.w.confidence = float(conf);
                         c.w.rotation = 0;
-                        c.box = r;
-                        c.score = 1e6 - k;
+                        c.box = area;
+                        c.score = 1e6;
                         c.bubble = true;
                         c.group = bubbleGroup;
                         cands.push_back(std::move(c));
@@ -1219,6 +1593,57 @@ static QVector<OcrWord> recognizeWithSession(TessSession &s, fz_context *ctx, fz
                             return true;
                     return false;
                 }), cands.end());
+    // Words the page already has as text: keep the page's own text and drop OCR readings of it.
+    {
+        struct ExWord { QRectF box; QString raw; };
+        QVector<ExWord> ex;
+        ExWord cur;
+        for (int i = 0; i <= existingText.size(); ++i) {
+            const bool end = i == existingText.size() || existingText[i].isSpace() || i >= existingQuads.size();
+            if (end) {
+                if (!cur.box.isEmpty())
+                    ex.push_back(cur);
+                cur = ExWord();
+                continue;
+            }
+            cur.box |= existingQuads[i].boundingRect();
+            cur.raw += existingText[i];
+        }
+        if (!ex.isEmpty()) {
+            cands.erase(std::remove_if(cands.begin(), cands.end(), [&](const Candidate &c) {
+                            const double area = polyArea(c.box);
+                            if (area <= 0)
+                                return false;
+                            if (c.bubble) {
+                                // A bubble the page already spells out (an earlier OCR, or real text).
+                                QVector<const ExWord *> in;
+                                for (const ExWord &e : ex)
+                                    if (c.box.contains(e.box.center()))
+                                        in.push_back(&e);
+                                std::sort(in.begin(), in.end(), [](const ExWord *a, const ExWord *b) {
+                                    return a->box.top() < b->box.top() - 0.3 * a->box.height()
+                                           || (qAbs(a->box.top() - b->box.top()) <= 0.3 * a->box.height()
+                                               && a->box.left() < b->box.left());
+                                });
+                                // Only clean text counts: exactly the bubble's rows as words ("HV", "0311"). Garbled
+                                // text from CAD exports ("' FQI >") cannot be searched, so the reading is kept.
+                                QStringList have;
+                                for (const ExWord *e : in)
+                                    have << e->raw;
+#ifdef ERA_OCR_DEBUG_BUILD
+                                if (qEnvironmentVariableIsSet("ERA_OCR_DEBUG"))
+                                    qWarning("bubble-dedupe '%s' page has '%s'", qPrintable(c.w.text), qPrintable(have.join(QLatin1Char('|'))));
+#endif
+                                return !have.isEmpty() && have == c.w.text.split(QLatin1Char(' '));
+                            }
+                            double covered = 0;
+                            for (const ExWord &e : ex)
+                                covered += polyArea(e.box.intersected(c.box));
+                            return covered > 0.5 * area;
+                        }),
+                        cands.end());
+        }
+    }
     // Resolve overlaps between orientations: keep the better-scoring reading.
     std::sort(cands.begin(), cands.end(), [](const Candidate &a, const Candidate &b) { return a.score > b.score; });
     std::vector<const Candidate *> kept;
@@ -1591,7 +2016,24 @@ OcrReport OcrEngine::ocrFile(const QString &input, const QString &output, const 
                 continue;
             if (progress)
                 progress(idx, pages.size(), 0, QStringLiteral("Page %1").arg(p + 1));
-            if (o.skipPagesWithText) {
+            if (o.skipPagesWithText && o.mode == OcrOptions::Drawing) {
+                // Drawings nearly always carry some real text (title block, notes) while the tags are drawn as
+                // lines, so "has text" is no reason to skip them: skip only pages PDF ERA has already read.
+                bool read = false;
+                if (pdf_document *pdf = pdf_specifics(ctx, doc)) {
+                    fz_try(ctx)
+                    {
+                        pdf_obj *po = pdf_lookup_page_obj(ctx, pdf, p);
+                        pdf_obj *fonts = pdf_dict_getl(ctx, po, PDF_NAME(Resources), PDF_NAME(Font), nullptr);
+                        read = pdf_dict_gets(ctx, fonts, "FERAOCR") != nullptr;
+                    }
+                    fz_catch(ctx) {}
+                }
+                if (read) {
+                    ++rep.pagesSkipped;
+                    continue;
+                }
+            } else if (o.skipPagesWithText) {
                 int count = 0;
                 fz_page *pg = nullptr;
                 fz_var(pg);

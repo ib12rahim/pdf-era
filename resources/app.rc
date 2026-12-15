@@ -3,8 +3,8 @@
 IDI_ICON1 ICON "pdf-era.ico"
 
 VS_VERSION_INFO VERSIONINFO
- FILEVERSION 0,5,1,0
- PRODUCTVERSION 0,5,1,0
+ FILEVERSION 0,5,2,0
+ PRODUCTVERSION 0,5,2,0
  FILEFLAGSMASK 0x3fL
  FILEFLAGS 0x0L
  FILEOS VOS_NT_WINDOWS32
@@ -17,12 +17,12 @@ BEGIN
         BEGIN
             VALUE "CompanyName", "PDF ERA"
             VALUE "FileDescription", "PDF ERA - PDF reader, search and OCR for engineering documents"
-            VALUE "FileVersion", "0.5.1"
+            VALUE "FileVersion", "0.5.2"
             VALUE "InternalName", "PDF-ERA"
             VALUE "LegalCopyright", "AGPL-3.0; includes MuPDF (Artifex), Tesseract, Qt"
             VALUE "OriginalFilename", "PDF-ERA.exe"
             VALUE "ProductName", "PDF ERA"
-            VALUE "ProductVersion", "0.5.1"
+            VALUE "ProductVersion", "0.5.2"
         END
     END
     BLOCK "VarFileInfo"

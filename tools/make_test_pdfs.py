@@ -3,6 +3,7 @@
 sample.pdf - vector pages with tags, a rotated page, AutoCAD-style hidden SHX comments, a FreeText box,
              layers, bookmarks and an attachment.
 scan.pdf   - a raster "scan" of a P&ID-like sheet with horizontal and vertical tags for OCR tests.
+bubbles.pdf - vector bubbles in tight CAD stroke lettering (TIT, TI, FI, FQI ...) for the bubble reader.
 """
 import sys, io, random
 import pymupdf
@@ -82,3 +83,54 @@ p = scan.new_page(width=1191, height=842)
 p.insert_image(p.rect, stream=buf.getvalue())
 scan.save(f"{out}/scan.pdf", deflate=True)
 print("tags:", len(tags))
+
+# ---------------------------------------------------------------- bubbles.pdf
+# Vector instrument bubbles lettered in a monoline CAD-style stroke font, kerned tight and drawn with a wide
+# pen so letters touch (as AutoCAD plots of P&IDs do), on a small 792 x 524 pt sheet. Bubbles stand side by
+# side at the same height (PIT 002 next to PI 002). OCR reads these wrongly without glyph-level reading:
+# TIT as LLL, TI as T, FI as F.
+STROKES = {  # unit box: x 0..0.6, y 0 (top)..1 (bottom)
+    "T": [[(0, 0), (0.6, 0)], [(0.3, 0), (0.3, 1)]],
+    "I": [[(0.0, 0), (0.0, 1)]],
+    "P": [[(0, 1), (0, 0), (0.45, 0), (0.6, 0.12), (0.6, 0.38), (0.45, 0.5), (0, 0.5)]],
+    "F": [[(0.6, 0), (0, 0), (0, 1)], [(0, 0.5), (0.45, 0.5)]],
+    "Y": [[(0, 0), (0.3, 0.5), (0.6, 0)], [(0.3, 0.5), (0.3, 1)]],
+    "Q": [[(0.15, 0), (0.45, 0), (0.6, 0.2), (0.6, 0.8), (0.45, 1), (0.15, 1), (0, 0.8), (0, 0.2), (0.15, 0)], [(0.35, 0.7), (0.65, 1.05)]],
+    "H": [[(0, 0), (0, 1)], [(0.6, 0), (0.6, 1)], [(0, 0.5), (0.6, 0.5)]],
+    "V": [[(0, 0), (0.3, 1), (0.6, 0)]],
+    "0": [[(0.15, 0), (0.45, 0), (0.6, 0.2), (0.6, 0.8), (0.45, 1), (0.15, 1), (0, 0.8), (0, 0.2), (0.15, 0)]],
+    "1": [[(0.15, 0.15), (0.3, 0), (0.3, 1)]],
+    "2": [[(0.02, 0.18), (0.15, 0.02), (0.45, 0.02), (0.58, 0.18), (0.58, 0.36), (0.02, 1), (0.6, 1)]],
+    "3": [[(0, 0.1), (0.15, 0), (0.45, 0), (0.6, 0.15), (0.6, 0.35), (0.45, 0.48), (0.2, 0.48)], [(0.45, 0.48), (0.6, 0.62), (0.6, 0.85), (0.45, 1), (0.15, 1), (0, 0.9)]],
+}
+ADV = {"I": 0.18}
+DIGIT_GAP = 0.22  # digits are spaced more than letters on CAD plots
+
+def stroke_text(page, text, cx, cy, h, pen):
+    widths = [ADV.get(c, 0.6) * h for c in text]
+    gap = (DIGIT_GAP if text[0].isdigit() else 0.1) * h
+    total = sum(widths) + gap * (len(text) - 1)
+    x = cx - total / 2
+    for c, wdt in zip(text, widths):
+        for path in STROKES[c]:
+            off = wdt / 2 if c == "I" else 0
+            pts = [pymupdf.Point(x + off + px * h, cy - h / 2 + py * h) for px, py in path]
+            sh = page.new_shape()
+            sh.draw_polyline(pts)
+            sh.finish(width=pen, lineCap=1, lineJoin=1, color=(0, 0, 0), closePath=False)
+            sh.commit()
+        x += wdt + gap
+
+bub = pymupdf.open()
+page = bub.new_page(width=792, height=524)
+page.insert_text((40, 40), "BUBBLE OCR TEST - CAD STROKE LETTERING", fontsize=8)
+TAGS = [("PIT", "002", 120, 200), ("PI", "002", 150, 200), ("TIT", "002", 120, 240), ("TI", "002", 150, 240),
+        ("TIT", "003", 260, 200), ("FIT", "003", 290, 200), ("FI", "003", 320, 200), ("FY", "003", 350, 200),
+        ("FQI", "003", 260, 240), ("HV", "0311", 290, 240), ("PIT", "003", 320, 240)]
+R = 5.15
+for top, bottom, cx, cy in TAGS:
+    page.draw_circle((cx, cy), R, width=0.45)
+    stroke_text(page, top, cx, cy - 1.75, 2.3, 0.3)
+    stroke_text(page, bottom, cx, cy + 2.0, 2.3, 0.3)
+page.draw_line((40, 300), (700, 300), width=0.8)
+bub.save(f"{out}/bubbles.pdf", deflate=True)
