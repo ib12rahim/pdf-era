@@ -30,6 +30,10 @@ struct OcrWord {
     QPolygonF quad;    // page space: ul, ur, lr, ll (reading direction)
     float confidence = 0;
     int rotation = 0;  // 0, 90, 270
+    // Stacked rows of one tag (instrument bubble: "PIT" over "002"). When set, text is the rows joined
+    // by spaces, and the text layer writes them on one line so the tag reads as one phrase.
+    QStringList rows;
+    QVector<QPolygonF> rowQuads; // page space, ul, ur, lr, ll, one per row
 };
 
 struct OcrReport {

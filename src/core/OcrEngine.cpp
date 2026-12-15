@@ -1536,10 +1536,9 @@ static QVector<OcrWord> recognizeWithSession(TessSession &s, fz_context *ctx, fz
                         qWarning("bubble conf=%.0f '%s' at %.1f,%.1f d=%.1f", conf, qPrintable(rows.join(QLatin1Char('/'))),
                                  pr.center().x(), pr.center().y(), pr.width());
 #endif
-                    // The tag is written as one phrase over the bubble's lettering ("PIT 002", "240 PIT 214").
-                    // Viewers that rebuild lines from positions (PDF-XChange, Edge) would otherwise join each row
-                    // with the row of a neighbouring bubble at the same height, and "PIT 002" would not be
-                    // found; one phrase also gives one highlight that covers the tag.
+                    // The tag is one phrase ("PIT 002", "240 PIT 214") that keeps its rows: the text layer
+                    // writes every row on one shared line (see writeLayer), so viewers that rebuild lines from
+                    // positions (PDF-XChange, Edge) cannot join a row with the row of a neighbouring bubble.
                     ++bubbleGroup;
                     QRectF area;
                     for (const QRectF &r : std::as_const(rowBoxes))
@@ -1550,6 +1549,14 @@ static QVector<OcrWord> recognizeWithSession(TessSession &s, fz_context *ctx, fz
                         c.w.quad = QPolygonF({ area.topLeft(), area.topRight(), area.bottomRight(), area.bottomLeft() });
                         c.w.confidence = float(conf);
                         c.w.rotation = 0;
+                        c.w.rows = rows;
+                        for (int k = 0; k < rows.size(); ++k) {
+                            QRectF r = rowBoxes.size() == rows.size()
+                                           ? rowBoxes[k]
+                                           : QRectF(area.x(), area.y() + area.height() * k / rows.size(), area.width(),
+                                                    area.height() / rows.size());
+                            c.w.rowQuads << QPolygonF({ r.topLeft(), r.topRight(), r.bottomRight(), r.bottomLeft() });
+                        }
                         c.box = area;
                         c.score = 1e6;
                         c.bubble = true;
@@ -1837,26 +1844,43 @@ static bool writeLayer(fz_context *ctx, pdf_document *doc, int pageNo, const QVe
     bool ok = true;
 
     // Prepare the word strings outside fz_try.
-    struct W { QByteArray hex; int units; fz_point ll, lr, ul; };
+    // A word is one run; a stacked tag is one run per row, all on the baseline of its last row.
+    struct Run { QByteArray hex; int units; fz_point ll, lr, ul; };
+    struct W { std::vector<Run> runs; };
+    auto hexOf = [unicodeFont](const QString &t, int *units) {
+        QByteArray hex;
+        if (unicodeFont) {
+            for (QChar c : t)
+                hex += QByteArray::number(c.unicode() | 0x10000, 16).mid(1).toUpper();
+            *units = int(t.size());
+        } else {
+            const QByteArray l1 = t.toLatin1();
+            hex = l1.toHex().toUpper();
+            *units = int(l1.size());
+        }
+        return hex;
+    };
+    auto runOf = [&](const QString &t, const QPolygonF &q) {
+        Run r;
+        r.hex = hexOf(t, &r.units);
+        r.ul = fz_make_point(float(q[0].x()), float(q[0].y()));
+        r.lr = fz_make_point(float(q[2].x()), float(q[2].y()));
+        r.ll = fz_make_point(float(q[3].x()), float(q[3].y()));
+        return r;
+    };
     std::vector<W> ws;
     ws.reserve(size_t(words.size()));
     for (const OcrWord &w : words) {
         W x;
-        if (unicodeFont) {
-            const QString t = w.text;
-            for (QChar c : t)
-                x.hex += QByteArray::number(c.unicode() | 0x10000, 16).mid(1).toUpper();
-            x.units = t.size();
-        } else {
-            const QByteArray l1 = w.text.toLatin1();
-            x.hex = l1.toHex().toUpper();
-            x.units = l1.size();
+        if (!w.rows.isEmpty() && w.rows.size() == w.rowQuads.size()) {
+            for (int k = 0; k < w.rows.size(); ++k)
+                if (w.rowQuads[k].size() == 4 && !w.rows[k].isEmpty())
+                    x.runs.push_back(runOf(w.rows[k], w.rowQuads[k]));
+        } else if (w.quad.size() == 4) {
+            x.runs.push_back(runOf(w.text, w.quad));
         }
-        x.ul = fz_make_point(float(w.quad[0].x()), float(w.quad[0].y()));
-        x.lr = fz_make_point(float(w.quad[2].x()), float(w.quad[2].y()));
-        x.ll = fz_make_point(float(w.quad[3].x()), float(w.quad[3].y()));
-        if (x.units > 0)
-            ws.push_back(x);
+        if (!x.runs.empty() && x.runs.front().units > 0)
+            ws.push_back(std::move(x));
     }
 
     fz_try(ctx)
@@ -1869,23 +1893,39 @@ static bool writeLayer(fz_context *ctx, pdf_document *doc, int pageNo, const QVe
 
         buf = fz_new_buffer(ctx, 4096);
         fz_append_string(ctx, buf, "\nQ\nq\n% PDF ERA OCR text layer\nBT\n3 Tr\n");
+        const char *space = unicodeFont ? "0020" : "20";
         for (const W &w : ws) {
-            const fz_point ll = fz_transform_point(w.ll, inv);
-            const fz_point lr = fz_transform_point(w.lr, inv);
-            const fz_point ul = fz_transform_point(w.ul, inv);
-            const float vx = lr.x - ll.x, vy = lr.y - ll.y;
-            const float ux = ul.x - ll.x, uy = ul.y - ll.y;
-            const float width = std::sqrt(vx * vx + vy * vy);
-            const float height = std::sqrt(ux * ux + uy * uy);
-            if (width < 0.1f || height < 0.1f)
+            // The line: direction and baseline of the last run (a tag's bottom row).
+            const Run &base = w.runs.back();
+            const fz_point bll = fz_transform_point(base.ll, inv);
+            const fz_point blr = fz_transform_point(base.lr, inv);
+            const float bx = blr.x - bll.x, by = blr.y - bll.y;
+            const float blen = std::sqrt(bx * bx + by * by);
+            if (blen < 0.1f)
                 continue;
-            const float c = vx / width, s = vy / width;
-            const float fs = height;
-            float tz = 100.0f * width / (w.units * 0.5f * fs);
-            if (!unicodeFont)
-                tz = 100.0f * width / (w.units * 0.55f * fs);
-            fz_append_printf(ctx, buf, "/FERAOCR %g Tf %g Tz %g %g %g %g %g %g Tm <%s> Tj\n", fs, tz, c, s, -s, c,
-                             ll.x, ll.y, w.hex.constData());
+            const float c = bx / blen, s = by / blen;
+            bool first = true;
+            for (const Run &r : w.runs) {
+                const fz_point ll = fz_transform_point(r.ll, inv);
+                const fz_point lr = fz_transform_point(r.lr, inv);
+                const fz_point ul = fz_transform_point(r.ul, inv);
+                // Along the line and up from it: a row above the baseline gets a font as tall as from the
+                // baseline to its top, so the run stays on the line and its glyphs still reach the row.
+                const float ox = (ll.x - bll.x) * c + (ll.y - bll.y) * s;
+                const float width = (lr.x - ll.x) * c + (lr.y - ll.y) * s;
+                const float height = -(ul.x - bll.x) * s + (ul.y - bll.y) * c;
+                if (width < 0.1f || height < 0.1f || r.units <= 0)
+                    continue;
+                const float fs = height;
+                float tz = 100.0f * width / (r.units * 0.5f * fs);
+                if (!unicodeFont)
+                    tz = 100.0f * width / (r.units * 0.55f * fs);
+                if (!first) // A space with no width joins the rows into one phrase.
+                    fz_append_printf(ctx, buf, "1 Tz <%s> Tj\n", space);
+                fz_append_printf(ctx, buf, "/FERAOCR %g Tf %g Tz %g %g %g %g %g %g Tm <%s> Tj\n", fs, tz, c, s, -s, c,
+                                 bll.x + ox * c, bll.y + ox * s, r.hex.constData());
+                first = false;
+            }
         }
         fz_append_string(ctx, buf, "ET\nQ\n");
 
