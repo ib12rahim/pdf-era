@@ -132,11 +132,13 @@ MainWindow::MainWindow(QWidget *parent)
             TextIndex::invalidate(finalPath);
         }
         openFile(finalPath, m_ocrReopenPage);
-        statusBar()->showMessage(tr("OCR finished: %1 page(s) recognised, %2 skipped, %3 words added.")
-                                     .arg(r.pagesDone)
-                                     .arg(r.pagesSkipped)
-                                     .arg(r.wordsWritten),
-                                 15000);
+        QString msg = tr("OCR finished: %1 page(s) recognised, %2 skipped, %3 words added.")
+                          .arg(r.pagesDone)
+                          .arg(r.pagesSkipped)
+                          .arg(r.wordsWritten);
+        if (r.hiddenRemoved > 0)
+            msg += QLatin1Char(' ') + tr("Hidden text of an earlier OCR was replaced.");
+        statusBar()->showMessage(msg, 15000);
     });
 
     QSettings st;
@@ -1745,6 +1747,7 @@ void MainWindow::onBatchOcr()
             total.pagesDone += r.pagesDone;
             total.pagesSkipped += r.pagesSkipped;
             total.wordsWritten += r.wordsWritten;
+            total.hiddenRemoved += r.hiddenRemoved;
             if (!r.error.isEmpty())
                 total.error += fi.fileName() + QStringLiteral(": ") + r.error + QLatin1Char('\n');
             total.cancelled = r.cancelled;

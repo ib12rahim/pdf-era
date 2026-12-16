@@ -22,6 +22,7 @@ struct OcrOptions {
     bool skipPagesWithText = true;
     bool removeLines = true;                     // drawing mode: drop long ruled lines before recognition
     bool rotatedText = true;                     // drawing mode: also read 90 / 270 degree text
+    bool replaceHiddenText = true;               // remove hidden text of an earlier OCR before reading
     int dpi = 0;                                 // 0 = mode default
 };
 
@@ -41,6 +42,7 @@ struct OcrReport {
     int pagesDone = 0;
     int pagesSkipped = 0;
     int wordsWritten = 0;
+    int hiddenRemoved = 0;   // characters of earlier hidden OCR text removed
     bool cancelled = false;
     QString error;
     QString output;

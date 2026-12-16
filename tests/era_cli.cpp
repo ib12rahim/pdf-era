@@ -26,7 +26,7 @@ static int usage()
     out << "era-cli info <pdf>\n"
            "era-cli render <pdf> <page1> <zoom> <out.png> [rotation]\n"
            "era-cli search <pdf|folder> <query> [--regex] [--case] [--whole] [--no-comments] [--bookmarks]\n"
-           "era-cli ocr <in.pdf> <out.pdf> [--lang eng+ara] [--mode fast|high|drawing] [--pages 1,2,5-7] [--tessdata dir] [--no-skip]\n"
+           "era-cli ocr <in.pdf> <out.pdf> [--lang eng+ara] [--mode fast|high|drawing] [--pages 1,2,5-7] [--tessdata dir] [--no-skip] [--keep-hidden]\n"
            "era-cli hastext <pdf>\n";
     out.flush();
     return 2;
@@ -680,6 +680,8 @@ int main(int argc, char **argv)
                 o.tessdata = a[++i];
             else if (a[i] == QLatin1String("--no-skip"))
                 o.skipPagesWithText = false;
+            else if (a[i] == QLatin1String("--keep-hidden"))
+                o.replaceHiddenText = false;
             else if (a[i] == QLatin1String("--dpi") && i + 1 < a.size())
                 o.dpi = a[++i].toInt();
         }
@@ -690,7 +692,7 @@ int main(int argc, char **argv)
                 out.flush();
             }
         });
-        out << "pages_done " << r.pagesDone << "\npages_skipped " << r.pagesSkipped << "\nwords " << r.wordsWritten
+        out << "pages_done " << r.pagesDone << "\npages_skipped " << r.pagesSkipped << "\nwords " << r.wordsWritten << "\nhidden_removed " << r.hiddenRemoved
             << "\nerror " << r.error << "\noutput " << r.output << "\nelapsed_ms " << t.elapsed() << "\n";
         return r.error.isEmpty() ? 0 : 1;
     }

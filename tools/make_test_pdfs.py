@@ -134,3 +134,27 @@ for top, bottom, cx, cy in TAGS:
     stroke_text(page, bottom, cx, cy + 2.0, 2.3, 0.3)
 page.draw_line((40, 300), (700, 300), width=0.8)
 bub.save(f"{out}/bubbles.pdf", deflate=True)
+
+# ---------------------------------------------------------------- oldocr.pdf
+# A drawing with an earlier OCR's hidden text layer (render mode 3) full of misreadings, and line numbers
+# lettered as artwork: PDF ERA removes the old layer, reads the sheet itself and joins each pipe size to its
+# line number, so "40-P-240043-DBB2AB8-N" is found (typed without the inch mark).
+LINES = [('40"-P-240043-DBB2AB8-N', 80, 120), ('30"-P-250004-DBB2AB8-N', 80, 220), ('6"-P-250008-DBB2AB8-N', 420, 120),
+         ('2"-CD-250165-ABB2AZZ-N', 420, 220), ('250-HV-0313', 80, 320), ('250-HV-0312', 260, 320)]
+old = pymupdf.open()
+pg = old.new_page(width=792, height=524)
+pg.insert_text((40, 40), "LINE NUMBER OCR TEST", fontsize=8)
+scale = 6  # render the lettering at 6 px per point, as CAD plots look when OCR renders them
+for text, x, y in LINES:
+    fnt = ImageFont.truetype(font.path, 9 * scale)
+    w = int(fnt.getlength(text)) + 4 * scale
+    im = Image.new("L", (w, 13 * scale), 255)
+    ImageDraw.Draw(im).text((2 * scale, 1 * scale), text, font=fnt, fill=0)
+    b = io.BytesIO()
+    im.save(b, "PNG")
+    pg.insert_image(pymupdf.Rect(x, y - 11, x + w / scale, y + 2), stream=b.getvalue())
+    pg.draw_line((x - 20, y + 4), (x + w / scale + 20, y + 4), width=0.8)  # the pipe under the number
+# the earlier OCR's hidden misreadings
+for text, x, y in [("40”-P— 240043— DBB2ABB—N", 80, 120), ("ZQXOLDJUNK", 420, 120), ("250-HN-0313", 80, 320)]:
+    pg.insert_text((x, y), text, fontsize=9, render_mode=3)
+old.save(f"{out}/oldocr.pdf", deflate=True)

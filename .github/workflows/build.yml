@@ -234,6 +234,17 @@ jobs:
           }
           $o = & $cli search dist/bubbles_OCR.pdf "LLL" 2>&1 | Out-String
           Check ($o -match 'TOTAL 0') "no LLL reading"
+          # Earlier hidden OCR text is replaced; line numbers and tags are read whole.
+          $o = & $cli ocr tests/data/oldocr.pdf dist/oldocr_OCR.pdf --lang eng --mode drawing --tessdata dist/PDF-ERA/tessdata 2>&1 | Out-String; Write-Host $o
+          Check ($o -match 'hidden_removed [1-9]') "earlier hidden OCR text removed"
+          foreach ($q in @("40-P-240043-DBB2AB8-N", '40"-P-240043-DBB2AB8-N', "30-P-250004-DBB2AB8-N", "6-P-250008-DBB2AB8-N", "2-CD-250165-ABB2AZZ-N", "250-HV-0313", "250-HV-0312")) {
+            $o = & $cli search dist/oldocr_OCR.pdf $q 2>&1 | Out-String
+            Check ($o -match 'TOTAL 1') "OCR line/tag $q"
+          }
+          foreach ($q in @("ZQXOLDJUNK", "DBB2ABB", "HN-0313")) {
+            $o = & $cli search dist/oldocr_OCR.pdf $q 2>&1 | Out-String
+            Check ($o -match 'TOTAL 0') "old misreading $q gone"
+          }
           Stop-Transcript | Out-Null
           if ($failed) { exit 1 }
 

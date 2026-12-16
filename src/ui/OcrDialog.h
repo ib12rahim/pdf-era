@@ -24,6 +24,7 @@ private:
     QLineEdit *m_rangeEdit;
     QComboBox *m_subset;
     QCheckBox *m_skip;
+    QCheckBox *m_replace;
     QCheckBox *m_eng, *m_ara;
     QComboBox *m_mode;
     QCheckBox *m_rotated, *m_lines;

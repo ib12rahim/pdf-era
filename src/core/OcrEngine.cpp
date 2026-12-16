@@ -1106,6 +1106,469 @@ static QVector<GlyphRow> readBubbleGlyphs(tesseract::TessBaseAPI *api, const std
     return rows;
 }
 
+// Typographic look-alikes in OCR output become the plain characters people type: dashes to '-', curly or
+// double-prime quotes to '"', single quotes and primes to '\''.
+static QString plainChars(const QString &t)
+{
+    QString o = t;
+    for (QChar &c : o) {
+        switch (c.unicode()) {
+        case 0x2010: case 0x2011: case 0x2012: case 0x2013: case 0x2014: case 0x2015: case 0x2212:
+        case 0xFE58: case 0xFE63: case 0xFF0D:
+            c = QLatin1Char('-');
+            break;
+        case 0x201C: case 0x201D: case 0x201E: case 0x201F: case 0x2033: case 0x2036: case 0xFF02:
+            c = QLatin1Char('"');
+            break;
+        case 0x2018: case 0x2019: case 0x201A: case 0x201B: case 0x2032: case 0xFF07:
+            c = QLatin1Char('\'');
+            break;
+        default:
+            break;
+        }
+    }
+    return o;
+}
+
+// Characters OCR confuses on CAD lettering.
+static bool confusable(QChar a, QChar b)
+{
+    static const char *groups[] = { "B8S5", "O0DQ", "I1L", "Z2", "G6" };
+    for (const char *g : groups) {
+        const QByteArray ga(g);
+        if (ga.contains(char(a.unicode())) && ga.contains(char(b.unicode())))
+            return true;
+    }
+    return false;
+}
+
+// A pipe size read as its own word ("40\"", "3/4\"") is joined to the line code that follows it on the
+// same line ("P-240043-DBB2AB8-N"), with the hyphen OCR tends to drop after the inch mark.
+static void joinLineSizes(QVector<OcrWord> &words)
+{
+    static const QRegularExpression sizeRe(QStringLiteral("^\\d{1,2}(\\.\\d|/\\d{1,2}|\\s?\\d/\\d)?[\"']-?$"));
+    static const QRegularExpression lineRe(QStringLiteral("^-?[A-Z]{1,4}-\\d{3,}"));
+    auto pt = [](const QPointF &p) { return p; };
+    QVector<bool> gone(words.size(), false);
+    for (int i = 0; i < words.size(); ++i) {
+        OcrWord &a = words[i];
+        static const QRegularExpression bareRe(QStringLiteral("^\\d{1,2}$"));
+        if (gone[i] || !a.rows.isEmpty() || a.quad.size() != 4)
+            continue;
+        const bool bare = bareRe.match(a.text).hasMatch();
+        if (!bare && !sizeRe.match(plainChars(a.text)).hasMatch())
+            continue;
+        const QPointF ul = pt(a.quad[0]), ur = pt(a.quad[1]), ll = pt(a.quad[3]);
+        const double len = std::hypot(ur.x() - ul.x(), ur.y() - ul.y());
+        const double h = std::hypot(ll.x() - ul.x(), ll.y() - ul.y());
+        if (len < 1e-3 || h < 1e-3)
+            continue;
+        const QPointF d((ur.x() - ul.x()) / len, (ur.y() - ul.y()) / len);
+        const QPointF n((ll.x() - ul.x()) / h, (ll.y() - ul.y()) / h);
+        int best = -1;
+        double bestGap = 1e9;
+        for (int j = 0; j < words.size(); ++j) {
+            const OcrWord &b = words[j];
+            if (j == i || gone[j] || !b.rows.isEmpty() || b.quad.size() != 4 || b.rotation != a.rotation
+                || !lineRe.match(plainChars(b.text).toUpper()).hasMatch())
+                continue;
+            const QPointF bl = b.quad[0];
+            const double hb = std::hypot(b.quad[3].x() - bl.x(), b.quad[3].y() - bl.y());
+            const double gap = (bl.x() - ur.x()) * d.x() + (bl.y() - ur.y()) * d.y();
+            const double off = (bl.x() - ul.x()) * n.x() + (bl.y() - ul.y()) * n.y();
+            if (gap < -0.3 * h || gap > 1.6 * h || std::abs(off) > 0.5 * h || hb < 0.7 * h || hb > 1.4 * h)
+                continue;
+            if (gap < bestGap) {
+                bestGap = gap;
+                best = j;
+            }
+        }
+        if (best < 0)
+            continue;
+        OcrWord &b = words[best];
+        QString left = plainChars(a.text);
+        if (left.endsWith(QLatin1Char('-')))
+            left.chop(1);
+        if (bare) // the inch mark was lost: a number right before a line code is its size
+            left += QLatin1Char('"');
+        QString right = plainChars(b.text);
+        if (right.startsWith(QLatin1Char('-')))
+            right.remove(0, 1);
+        a.text = left + QLatin1Char('-') + right;
+        a.quad = QPolygonF({ a.quad[0], b.quad[1], b.quad[2], a.quad[3] });
+        a.confidence = std::min(a.confidence, b.confidence);
+        gone[best] = true;
+    }
+    QVector<OcrWord> out;
+    out.reserve(words.size());
+    for (int i = 0; i < words.size(); ++i)
+        if (!gone[i])
+            out.push_back(std::move(words[i]));
+    words = std::move(out);
+}
+
+// Codes on a drawing (line numbers, tag numbers) are upper case, and a piping class such as DBB2AB8 is printed
+// many times on one sheet. A code read only once that differs from a code read several times only by
+// characters OCR confuses (DBB2ABB, DBB2ABS for DBB2AB8) takes the spelling the sheet uses most.
+static void cleanCodes(QVector<OcrWord> &words)
+{
+    static const QRegularExpression codeRe(QStringLiteral("^[A-Za-z0-9\"'./]*[0-9][A-Za-z0-9\"'./]*([-][A-Za-z0-9\"'./]+)+$|"
+                                                          "^[A-Za-z0-9\"'./]+([-][A-Za-z0-9\"'./]*[0-9][A-Za-z0-9\"'./]*)+$"));
+    auto isClass = [](const QString &seg) {
+        bool l = false, d = false;
+        for (QChar c : seg) {
+            l |= c.isLetter();
+            d |= c.isDigit();
+        }
+        return l && d && seg.size() >= 4;
+    };
+    QHash<QString, int> freq;
+    QVector<bool> isCode(words.size(), false);
+    for (int i = 0; i < words.size(); ++i) {
+        OcrWord &w = words[i];
+        w.text = plainChars(w.text);
+        for (QString &r : w.rows)
+            r = plainChars(r);
+        if (!w.rows.isEmpty())
+            continue; // instrument bubbles have their own reader
+        // Stray marks OCR adds at the ends of a code (a ruled line read as '|').
+        static const QRegularExpression ends(QStringLiteral("^[|!)(\\]\\[]+|[|!;:,°)(\\]\\[]+$"));
+        static const QRegularExpression classRe(QStringLiteral("^(?=.*[A-Za-z])(?=.*\\d)[A-Za-z0-9]{5,}$"));
+        const QString trimmed = QString(w.text).remove(ends);
+        if (trimmed != w.text && (codeRe.match(trimmed).hasMatch() || classRe.match(trimmed).hasMatch()))
+            w.text = trimmed;
+        if (codeRe.match(w.text).hasMatch() || classRe.match(w.text).hasMatch()
+            || (w.text.endsWith(QLatin1Char('-')) && codeRe.match(w.text.chopped(1)).hasMatch())) {
+            w.text = w.text.toUpper();
+            isCode[i] = true;
+            for (const QString &seg : w.text.split(QLatin1Char('-')))
+                if (isClass(seg))
+                    ++freq[seg];
+        }
+    }
+    QHash<QString, QString> fix;
+    for (auto it = freq.cbegin(); it != freq.cend(); ++it) {
+        const QString &s = it.key();
+        QString best;
+        int bestN = 0;
+        for (auto jt = freq.cbegin(); jt != freq.cend(); ++jt) {
+            const QString &v = jt.key();
+            if (v.size() != s.size() || v == s || jt.value() < 2 || jt.value() < 2 * it.value())
+                continue;
+            int diff = 0;
+            bool ok = true;
+            for (int k = 0; k < s.size() && ok; ++k)
+                if (s[k] != v[k]) {
+                    ++diff;
+                    ok = confusable(s[k], v[k]);
+                }
+            if (ok && diff > 0 && diff <= (s.size() >= 6 ? 2 : 1) && jt.value() > bestN) {
+                best = v;
+                bestN = jt.value();
+            }
+        }
+        if (!best.isEmpty())
+            fix.insert(s, best);
+    }
+    // Function letters of tag numbers (250-HV-0313): one odd spelling among many of the same length that
+    // differs by one letter OCR swaps on thin CAD strokes (HN, HY for HV) takes the common one.
+    static const QRegularExpression tagRe(QStringLiteral("^(\\d{3})-([A-Z]{1,4})-(\\d{3,5}[A-Z]?)$"));
+    QHash<QString, int> codes;
+    for (int i = 0; i < words.size(); ++i)
+        if (isCode[i]) {
+            const QRegularExpressionMatch m = tagRe.match(words[i].text);
+            if (m.hasMatch())
+                ++codes[m.captured(2)];
+        }
+    QHash<QString, QString> codeFix;
+    for (auto it = codes.cbegin(); it != codes.cend(); ++it) {
+        if (it.value() > 1)
+            continue;
+        for (auto jt = codes.cbegin(); jt != codes.cend(); ++jt) {
+            const QString &a = it.key(), &b = jt.key();
+            if (jt.value() < 5 || a.size() != b.size() || a == b)
+                continue;
+            int diff = 0, pos = -1;
+            for (int k = 0; k < a.size(); ++k)
+                if (a[k] != b[k]) {
+                    ++diff;
+                    pos = k;
+                }
+            static const QByteArray thin("VYNWU");
+            if (diff == 1 && ((thin.contains(char(a[pos].unicode())) && thin.contains(char(b[pos].unicode())))
+                              || confusable(a[pos], b[pos]))) {
+                codeFix.insert(a, b);
+                break;
+            }
+        }
+    }
+    for (int i = 0; i < words.size(); ++i) {
+        if (!isCode[i] || codeFix.isEmpty())
+            continue;
+        const QRegularExpressionMatch m = tagRe.match(words[i].text);
+        if (m.hasMatch() && codeFix.contains(m.captured(2)))
+            words[i].text = m.captured(1) + QLatin1Char('-') + codeFix.value(m.captured(2)) + QLatin1Char('-') + m.captured(3);
+    }
+    if (fix.isEmpty())
+        return;
+    for (int i = 0; i < words.size(); ++i) {
+        if (!isCode[i])
+            continue;
+        QStringList segs = words[i].text.split(QLatin1Char('-'));
+        for (QString &seg : segs)
+            seg = fix.value(seg, seg);
+        words[i].text = segs.join(QLatin1Char('-'));
+    }
+}
+
+// A line number OCR read without its size ("P-250042-DBB2AB8-N") or its last part ("...-DBB2AB8-") is read
+// again on its own: the line is drawn straight from the page at high resolution, turned level, with room before
+// and after, and read as one line. The new reading is taken only when it is a whole line number with the same
+// serial number.
+static void rereadLineNumbers(TessSession &s, fz_context *ctx, fz_display_list *list, QVector<OcrWord> &words,
+                              const std::atomic<bool> *cancel)
+{
+    static const QRegularExpression partRe(QStringLiteral("^[\"'-]*[A-Z]{1,4}-(\\d{5,})(-[A-Z0-9]*)+$|"
+                                                          "^\\d{1,2}[\"']-[A-Z]{1,4}-(\\d{5,})(-[A-Z0-9]+)*-$"));
+    // size, inch mark, fluid code, serial; anything OCR adds around it is ignored
+    static const QRegularExpression headRe(QStringLiteral("(\\d{1,2}(?:\\.\\d|/\\d{1,2})?)[\"']?-?([A-Z]{1,4})-(\\d{5,})"));
+    // Tag numbers (250-HV-0313): area, function letters, number. A tag read with junk at its ends, without its
+    // area, or with a number shorter than the sheet's usual length is read again the same way.
+    static const QRegularExpression tagStrict(QStringLiteral("^(\\d{3})-([A-Z]{1,4})-(\\d{3,5})[A-Z]?$"));
+    static const QRegularExpression tagLoose(QStringLiteral("^[^A-Z0-9]*(\\d{0,3})-?([A-Z]{1,4})-(\\d{2,5})[^A-Z0-9]*$"));
+    static const QRegularExpression tagFind(QStringLiteral("(\\d{3})-?([A-Z]{1,4})-(\\d{3,5})(?![0-9])"));
+    // Usual number length per function code (HV numbers have 4 digits here), and the areas the sheet uses.
+    QHash<QString, QHash<int, int>> numLen;
+    QHash<QString, QHash<QString, int>> areas; // per function code
+    for (const OcrWord &w : std::as_const(words)) {
+        const QRegularExpressionMatch m = tagStrict.match(plainChars(w.text).toUpper());
+        if (w.rows.isEmpty() && m.hasMatch()) {
+            ++numLen[m.captured(2)][int(m.captured(3).size())];
+            ++areas[m.captured(2)][m.captured(1)];
+        }
+    }
+    auto usualLen = [&](const QString &code) {
+        int best = 0, bestN = 0;
+        const QHash<int, int> &h = numLen[code];
+        for (auto it = h.cbegin(); it != h.cend(); ++it)
+            if (it.value() >= 3 && it.value() > bestN) {
+                best = it.key();
+                bestN = it.value();
+            }
+        return best;
+    };
+    QVector<bool> drop(words.size(), false);
+    for (int i = 0; i < words.size(); ++i) {
+        if (cancel && cancel->load())
+            return;
+        OcrWord &w = words[i];
+        if (!w.rows.isEmpty() || w.quad.size() != 4)
+            continue;
+        const QString t = plainChars(w.text).toUpper();
+        const QRegularExpressionMatch pm = partRe.match(t);
+        bool tag = false;
+        QString serial, tagCode;
+        if (pm.hasMatch()) {
+            serial = pm.captured(1).isEmpty() ? pm.captured(3) : pm.captured(1);
+        } else {
+            const QRegularExpressionMatch sm = tagStrict.match(t);
+            const QRegularExpressionMatch lm = tagLoose.match(t);
+            if (sm.hasMatch() ? (sm.captured(3).size() < usualLen(sm.captured(2))) : lm.hasMatch()) {
+                tag = true;
+                const QRegularExpressionMatch &m = sm.hasMatch() ? sm : lm;
+                serial = m.captured(3);
+                tagCode = m.captured(2);
+            }
+        }
+        if (serial.isEmpty())
+            continue;
+        const QPointF ul = w.quad[0], ur = w.quad[1], ll = w.quad[3];
+        const double len = std::hypot(ur.x() - ul.x(), ur.y() - ul.y());
+        const double h = std::hypot(ll.x() - ul.x(), ll.y() - ul.y());
+        if (len < 1e-3 || h < 0.5)
+            continue;
+        const QPointF d((ur.x() - ul.x()) / len, (ur.y() - ul.y()) / len);
+        const QPointF n((ll.x() - ul.x()) / h, (ll.y() - ul.y()) / h);
+        const double back = (tag ? 4.0 : 5.0) * h, fwd = (tag ? 1.5 : 2.0) * h, pad = 0.45 * h;
+        const double k = 40.0 / h; // pixels per point: letters about 40 px tall
+        const QPointF o = ul - d * back - n * pad;
+        const int iw = int((back + len + fwd) * k), ih = int((h + 2 * pad) * k);
+        if (iw < 20 || ih < 10 || iw > 8000)
+            continue;
+        std::vector<uint8_t> img(size_t(iw) * ih, 255);
+        bool ok = true;
+        fz_pixmap *pix = nullptr;
+        fz_device *dev = nullptr;
+        fz_var(pix);
+        fz_var(dev);
+        fz_try(ctx)
+        {
+            const fz_irect ib = fz_make_irect(0, 0, iw, ih);
+            pix = fz_new_pixmap_with_bbox_and_data(ctx, fz_device_gray(ctx), ib, nullptr, 0, img.data());
+            fz_clear_pixmap_with_value(ctx, pix, 255);
+            dev = fz_new_draw_device(ctx, fz_identity, pix);
+            fz_matrix m;
+            m.a = float(k * d.x());
+            m.b = float(k * n.x());
+            m.c = float(k * d.y());
+            m.d = float(k * n.y());
+            m.e = float(-k * (d.x() * o.x() + d.y() * o.y()));
+            m.f = float(-k * (n.x() * o.x() + n.y() * o.y()));
+            fz_run_display_list(ctx, list, dev, m, fz_rect_from_irect(ib), nullptr);
+            fz_close_device(ctx, dev);
+        }
+        fz_always(ctx)
+        {
+            fz_drop_device(ctx, dev);
+            fz_drop_pixmap(ctx, pix);
+        }
+        fz_catch(ctx)
+            ok = false;
+        if (!ok)
+            continue;
+        removeLongLines(img, iw, ih, int(3.0 * h * k)); // the pipe the number sits on
+        // Lines crossing the strip (a pipe meeting the line number) run from edge to edge: letters never do.
+        for (int x = 0; x < iw; ++x) {
+            int dark = 0;
+            for (int y = 0; y < ih; ++y)
+                dark += img[size_t(y) * iw + x] < 128;
+            if (dark >= int(0.85 * ih))
+                for (int y = 0; y < ih; ++y)
+                    img[size_t(y) * iw + x] = 255;
+        }
+        s.api->SetPageSegMode(tesseract::PSM_SINGLE_LINE);
+        s.api->SetVariable("tessedit_char_whitelist", "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-\"'/.");
+        s.api->SetImage(img.data(), iw, ih, 1, iw);
+        s.api->SetSourceResolution(int(k * 72));
+        QString got;
+        int gx1 = -1, gx2 = -1;
+        if (s.api->Recognize(nullptr) == 0) {
+            std::unique_ptr<tesseract::ResultIterator> it(s.api->GetIterator());
+            if (it) {
+                // The word holding the serial number, joined to the words right before it (size, inch mark).
+                QStringList texts;
+                QVector<QPair<int, int>> xs;
+                do {
+                    std::unique_ptr<char[]> wt(it->GetUTF8Text(tesseract::RIL_WORD));
+                    int x1, y1, x2, y2;
+                    if (!wt || !it->BoundingBox(tesseract::RIL_WORD, &x1, &y1, &x2, &y2))
+                        continue;
+                    texts << plainChars(QString::fromUtf8(wt.get())).toUpper();
+                    xs << qMakePair(x1, x2);
+                } while (it->Next(tesseract::RIL_WORD));
+#ifdef ERA_OCR_DEBUG_BUILD
+                if (qEnvironmentVariableIsSet("ERA_OCR_DEBUG"))
+                    qWarning("line reread try '%s': %s", qPrintable(w.text), qPrintable(texts.join(QLatin1Char('|'))));
+                if (qEnvironmentVariableIsSet("ERA_OCR_DEBUG2")) {
+                    QImage qi(img.data(), iw, ih, iw, QImage::Format_Grayscale8);
+                    qi.save(QStringLiteral("/tmp/reread_%1.png").arg(serial));
+                }
+#endif
+                for (int a = 0; a < texts.size() && tag; ++a) {
+                    // The word with the number, alone or joined to the word before it (the area).
+                    for (int first = a; first >= std::max(0, a - 1) && got.isEmpty(); --first) {
+                        QString cand;
+                        for (int b = first; b <= a; ++b)
+                            cand += texts[b];
+                        QRegularExpressionMatchIterator ti = tagFind.globalMatch(cand);
+                        while (ti.hasNext()) {
+                            const QRegularExpressionMatch tm = ti.next();
+                            const QString num = tm.captured(3);
+                            if (!num.startsWith(serial) || !tm.captured(2).endsWith(tagCode))
+                                continue;
+                            // An area the old reading did not have, which no other tag with these letters uses,
+                            // one digit off the area they all use (950-HV for 250-HV), is that area.
+                            QString area = tm.captured(1);
+                            const QHash<QString, int> &known = areas[tm.captured(2)];
+                            if (!known.contains(area) && !t.startsWith(area))
+                                for (auto at = known.cbegin(); at != known.cend(); ++at) {
+                                    int diff = 0;
+                                    for (int q = 0; q < 3; ++q)
+                                        diff += at.key()[q] != area[q];
+                                    if (diff == 1 && at.value() >= 5) {
+                                        area = at.key();
+                                        break;
+                                    }
+                                }
+                            got = area + QLatin1Char('-') + tm.captured(2) + QLatin1Char('-') + num;
+                            const int span = xs[a].second - xs[first].first;
+                            const int cs = std::max<qsizetype>(1, cand.size());
+                            gx1 = xs[first].first + int(span * double(tm.capturedStart()) / cs);
+                            gx2 = xs[first].first + int(span * double(tm.capturedEnd()) / cs);
+                            break;
+                        }
+                    }
+                    if (!got.isEmpty())
+                        break;
+                }
+                for (int a = 0; a < texts.size() && !tag; ++a) {
+                    if (!texts[a].contains(serial))
+                        continue;
+                    QString cand = texts[a];
+                    int first = a;
+                    // join up to two words before it that sit close (the size and the inch mark)
+                    while (first > 0 && a - first < 2 && xs[first].first - xs[first - 1].second < int(1.2 * h * k)) {
+                        --first;
+                        cand = texts[first] + cand;
+                    }
+                    QRegularExpressionMatchIterator hi = headRe.globalMatch(cand);
+                    while (hi.hasNext()) {
+                        const QRegularExpressionMatch hm = hi.next();
+                        if (hm.captured(3) != serial)
+                            continue;
+                        // The rest after the serial: the original reading when it was whole, else the new one.
+                        const QString origTail = t.mid(t.indexOf(serial) + serial.size());
+                        QString tail;
+                        static const QRegularExpression wholeTail(QStringLiteral("^(-[A-Z0-9]+)+$"));
+                        if (wholeTail.match(origTail).hasMatch()) {
+                            tail = origTail;
+                        } else {
+                            const QString nt = cand.mid(hm.capturedEnd());
+                            static const QRegularExpression newTail(QStringLiteral("^(-[A-Z0-9]+)+"));
+                            const QRegularExpressionMatch tm = newTail.match(nt);
+                            if (!tm.hasMatch())
+                                break;
+                            tail = tm.captured(0);
+                        }
+                        got = hm.captured(1) + QStringLiteral("\"-") + hm.captured(2) + QLatin1Char('-') + serial + tail;
+                        // Box: from the size to the end of the word.
+                        const int span = xs[a].second - xs[first].first;
+                        gx1 = xs[first].first + int(span * double(hm.capturedStart()) / std::max<qsizetype>(1, cand.size()));
+                        gx2 = xs[a].second;
+                        break;
+                    }
+                    break;
+                }
+            }
+        }
+        s.api->SetVariable("tessedit_char_whitelist", "");
+        if (got.isEmpty() || got.endsWith(QLatin1Char('-')))
+            continue;
+#ifdef ERA_OCR_DEBUG_BUILD
+        if (qEnvironmentVariableIsSet("ERA_OCR_DEBUG"))
+            qWarning("line reread '%s' -> '%s'", qPrintable(w.text), qPrintable(got));
+#endif
+        // New extent along the line, from the re-read word boxes.
+        const double s0 = gx1 / k - back, s1 = gx2 / k - back; // relative to ul, in points along d
+        const QPointF nul = ul + d * std::min(0.0, s0);
+        const QPointF nur = ul + d * (tag ? s1 : std::max(len, s1));
+        w.text = got;
+        w.quad = QPolygonF({ nul, nur, nur + n * h, nul + n * h });
+        // Words now inside the line number (a size read on its own) are dropped.
+        const QRectF nb = w.quad.boundingRect();
+        for (int j = 0; j < words.size(); ++j)
+            if (j != i && words[j].rows.isEmpty() && words[j].quad.size() == 4
+                && nb.contains(words[j].quad.boundingRect().center()))
+                drop[j] = true;
+    }
+    QVector<OcrWord> out;
+    out.reserve(words.size());
+    for (int i = 0; i < words.size(); ++i)
+        if (!drop[i])
+            out.push_back(std::move(words[i]));
+    words = std::move(out);
+}
+
 static QVector<OcrWord> recognizeWithSession(TessSession &s, fz_context *ctx, fz_document *doc, int pageNo,
                                              const OcrOptions &o, const std::atomic<bool> *cancel, QString *error,
                                              const std::function<void(int)> &pct)
@@ -1588,8 +2051,6 @@ static QVector<OcrWord> recognizeWithSession(TessSession &s, fz_context *ctx, fz
             }
         }
     }
-    fz_drop_display_list(ctx, list);
-
     // Inside an instrument bubble the bubble reading is the only one kept.
     cands.erase(std::remove_if(cands.begin(), cands.end(), [&](const Candidate &c) {
                     if (c.bubble)
@@ -1704,6 +2165,13 @@ static QVector<OcrWord> recognizeWithSession(TessSession &s, fz_context *ctx, fz
         for (const Candidate *o : g)
             result.push_back(o->w);
     }
+    if (drawing) {
+        joinLineSizes(result);
+        if (!(cancel && cancel->load()))
+            rereadLineNumbers(s, ctx, list, result, cancel);
+    }
+    fz_drop_display_list(ctx, list);
+    cleanCodes(result);
     return result;
 }
 
@@ -1995,6 +2463,77 @@ bool OcrEngine::writeTextLayer(fz_context *ctx, pdf_document *doc, int page, con
     return ok;
 }
 
+// Hidden text from an earlier OCR (render mode 3 or 7: invisible, or clip only) is removed before the page is
+// read, so its misreadings neither stay searchable nor stop PDF ERA from reading the lettering itself. Visible
+// text (CAD text, typed notes) is kept. Returns the number of characters removed.
+static int stripHiddenText(fz_context *ctx, pdf_document *doc, int pageNo)
+{
+    int removed = 0;
+    pdf_page *page = nullptr;
+    fz_var(page);
+    fz_try(ctx)
+    {
+        page = pdf_load_page(ctx, doc, pageNo);
+        // Quick look first: no "3 Tr" / "7 Tr" in the page or its forms means nothing to rewrite.
+        static const QRegularExpression trRe(QStringLiteral("(^|[\\s\\]>)])[37]\\s+Tr\\b"));
+        auto streamHas = [&](pdf_obj *st) {
+            bool found = false;
+            fz_buffer *b = nullptr;
+            fz_var(b);
+            fz_try(ctx)
+            {
+                b = pdf_load_stream(ctx, st);
+                unsigned char *data = nullptr;
+                const size_t len = fz_buffer_storage(ctx, b, &data);
+                found = trRe.match(QString::fromLatin1(reinterpret_cast<const char *>(data), int(len))).hasMatch();
+            }
+            fz_always(ctx)
+                fz_drop_buffer(ctx, b);
+            fz_catch(ctx) {}
+            return found;
+        };
+        bool hidden = false;
+        pdf_obj *contents = pdf_dict_get(ctx, page->obj, PDF_NAME(Contents));
+        if (pdf_is_array(ctx, contents)) {
+            for (int i = 0; i < pdf_array_len(ctx, contents) && !hidden; ++i)
+                hidden = streamHas(pdf_array_get(ctx, contents, i));
+        } else if (contents) {
+            hidden = streamHas(contents);
+        }
+        pdf_obj *xo = pdf_dict_getl(ctx, page->obj, PDF_NAME(Resources), PDF_NAME(XObject), nullptr);
+        for (int i = 0; i < pdf_dict_len(ctx, xo) && !hidden; ++i) {
+            pdf_obj *f = pdf_dict_get_val(ctx, xo, i);
+            if (pdf_name_eq(ctx, pdf_dict_get(ctx, f, PDF_NAME(Subtype)), PDF_NAME(Form)))
+                hidden = streamHas(f);
+        }
+        if (hidden) {
+            pdf_sanitize_filter_options so = {};
+            so.opaque = &removed;
+            so.text_filter = [](fz_context *, void *opaque, int *, int, fz_matrix, fz_matrix, fz_rect, int tr, float,
+                                float) -> int {
+                if (tr == 3 || tr == 7) {
+                    ++*static_cast<int *>(opaque);
+                    return 1;
+                }
+                return 0;
+            };
+            pdf_filter_factory list[2] = { { pdf_new_sanitize_filter, &so }, { nullptr, nullptr } };
+            pdf_filter_options fo = {};
+            fo.recurse = 1;
+            fo.filters = list;
+            fo.newlines = 1;
+            pdf_filter_page_contents(ctx, doc, page, &fo);
+        }
+    }
+    fz_always(ctx)
+        fz_drop_page(ctx, reinterpret_cast<fz_page *>(page));
+    fz_catch(ctx)
+    {
+        qWarning("PDF ERA: could not remove earlier OCR text on page %d", pageNo + 1);
+    }
+    return removed;
+}
+
 OcrReport OcrEngine::ocrFile(const QString &input, const QString &output, const OcrOptions &oIn,
                              const std::atomic<bool> *cancel, const Progress &progress)
 {
@@ -2094,6 +2633,8 @@ OcrReport OcrEngine::ocrFile(const QString &input, const QString &output, const 
                     continue;
                 }
             }
+            if (o.replaceHiddenText)
+                rep.hiddenRemoved += stripHiddenText(ctx, pdf, p);
             if (!session) {
                 session = std::make_unique<TessSession>(ctx, o);
                 if (!session->ok()) {

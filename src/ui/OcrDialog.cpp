@@ -63,6 +63,10 @@ OcrDialog::OcrDialog(int pageCount, int currentPage, const QString &tessdata, QW
     m_subset->addItems({ tr("All pages in range"), tr("Odd pages only"), tr("Even pages only") });
     m_skip = new QCheckBox(tr("Skip pages that already contain text"), range);
     m_skip->setChecked(st.value(QStringLiteral("ocr/skip"), true).toBool());
+    m_replace = new QCheckBox(tr("Replace hidden text from an earlier OCR"), range);
+    m_replace->setToolTip(tr("Removes the invisible text another OCR left on the page, so its misreadings are not "
+                             "searched or copied, and reads that lettering again. Visible text is kept."));
+    m_replace->setChecked(st.value(QStringLiteral("ocr/replace"), true).toBool());
     m_all->setChecked(true);
     rg->addWidget(m_all, 0, 0, 1, 2);
     rg->addWidget(m_current, 1, 0, 1, 2);
@@ -71,6 +75,7 @@ OcrDialog::OcrDialog(int pageCount, int currentPage, const QString &tessdata, QW
     rg->addWidget(new QLabel(tr("Subset:"), range), 3, 0);
     rg->addWidget(m_subset, 3, 1);
     rg->addWidget(m_skip, 4, 0, 1, 2);
+    rg->addWidget(m_replace, 5, 0, 1, 2);
     v->addWidget(range);
     connect(m_rangeEdit, &QLineEdit::textEdited, this, [this] { m_range->setChecked(true); });
 
@@ -145,6 +150,7 @@ OcrDialog::OcrDialog(int pageCount, int currentPage, const QString &tessdata, QW
         }
         QSettings st;
         st.setValue(QStringLiteral("ocr/skip"), m_skip->isChecked());
+        st.setValue(QStringLiteral("ocr/replace"), m_replace->isChecked());
         st.setValue(QStringLiteral("ocr/eng"), m_eng->isChecked());
         st.setValue(QStringLiteral("ocr/ara"), m_ara->isChecked());
         st.setValue(QStringLiteral("ocr/mode"), m_mode->currentIndex());
@@ -167,6 +173,7 @@ OcrOptions OcrDialog::options() const
         l << QStringLiteral("ara");
     o.languages = l.join(QLatin1Char('+'));
     o.skipPagesWithText = m_skip->isChecked();
+    o.replaceHiddenText = m_replace->isChecked();
     o.rotatedText = m_rotated->isChecked();
     o.removeLines = m_lines->isChecked();
     QVector<int> pages;

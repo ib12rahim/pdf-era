@@ -456,7 +456,21 @@ QString stripDiacritics(const QString &s, QVector<int> *map)
             || c.unicode() == 0x0640)
             continue;
         QChar base = c;
-        if (c.decompositionTag() == QChar::Canonical) {
+        switch (c.unicode()) { // dash and quote look-alikes match what people type
+        case 0x2010: case 0x2011: case 0x2012: case 0x2013: case 0x2014: case 0x2015: case 0x2212:
+        case 0xFE58: case 0xFE63: case 0xFF0D:
+            base = QLatin1Char('-');
+            break;
+        case 0x201C: case 0x201D: case 0x201E: case 0x201F: case 0x2033: case 0x2036: case 0xFF02:
+            base = QLatin1Char('"');
+            break;
+        case 0x2018: case 0x2019: case 0x201A: case 0x201B: case 0x2032: case 0xFF07:
+            base = QLatin1Char('\'');
+            break;
+        default:
+            break;
+        }
+        if (base == c && c.decompositionTag() == QChar::Canonical) {
             const QString d = c.decomposition();
             if (!d.isEmpty())
                 base = d.at(0);
@@ -470,13 +484,14 @@ QString stripDiacritics(const QString &s, QVector<int> *map)
 
 static bool isTagSeparator(QChar c)
 {
-    return c.isSpace() || c == QLatin1Char('-') || c == QLatin1Char('_') || c == QLatin1Char('/');
+    return c.isSpace() || c == QLatin1Char('-') || c == QLatin1Char('_') || c == QLatin1Char('/')
+           || c == QLatin1Char('"') || c == QLatin1Char('\'');
 }
 
 // Short queries made of letters, digits and separators with at least one digit, e.g. PIT-601, 200 TIT 406.
 static bool looksLikeTagQuery(const QString &t)
 {
-    static const QRegularExpression re(QStringLiteral("^[A-Za-z0-9\"]+([\\s\\-_/]+[A-Za-z0-9\"]+)*$"));
+    static const QRegularExpression re(QStringLiteral("^[A-Za-z0-9\"']+([\\s\\-_/\"']+[A-Za-z0-9\"']+)*$"));
     bool digit = false;
     for (QChar c : t)
         digit |= c.isDigit();
@@ -497,7 +512,7 @@ Matcher::Matcher(const SearchOptions &o)
             else if (c == QLatin1Char('?'))
                 pat += QStringLiteral("[^\\s]");
             else if (isTagSeparator(c))
-                pat += QStringLiteral("[\\s\\-_/]*");
+                pat += QStringLiteral("[\\s\\-_/\"']*");
             else
                 pat += QRegularExpression::escape(QString(c));
         }
@@ -511,11 +526,12 @@ Matcher::Matcher(const SearchOptions &o)
                 spaced += QLatin1Char(' ');
             spaced += text[i];
         }
-        const QStringList parts = spaced.split(QRegularExpression(QStringLiteral("[\\s\\-_/]+")), Qt::SkipEmptyParts);
+        // Inch and foot marks are optional too: 40-P-240043 finds 40"-P-240043.
+        const QStringList parts = spaced.split(QRegularExpression(QStringLiteral("[\\s\\-_/\"']+")), Qt::SkipEmptyParts);
         QStringList esc;
         for (const QString &p : parts)
             esc << QRegularExpression::escape(p);
-        pat = esc.join(QStringLiteral("[\\s\\-_/]*"));
+        pat = esc.join(QStringLiteral("[\\s\\-_/\"']*"));
     } else {
         // Literal; collapse runs of whitespace so a query matches across line-wrapped OCR spacing.
         const QStringList parts = text.simplified().split(QLatin1Char(' '), Qt::SkipEmptyParts);
