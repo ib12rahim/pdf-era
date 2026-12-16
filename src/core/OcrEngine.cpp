@@ -1280,6 +1280,42 @@ static void cleanCodes(QVector<OcrWord> &words)
             if (m.hasMatch())
                 ++codes[m.captured(2)];
         }
+    // Tag letters read as look-alike digits (ZSO as 250 in 250-250-0027): when the digits spell letters that
+    // differ by at most one from letters the sheet uses for other tags (ZSC), they are those letters.
+    static const QRegularExpression digitTag(QStringLiteral("^(\\d{3})-(\\d{2,4})-(\\d{3,5})$"));
+    for (int i = 0; i < words.size(); ++i) {
+        if (!isCode[i])
+            continue;
+        const QRegularExpressionMatch m = digitTag.match(words[i].text);
+        if (!m.hasMatch())
+            continue;
+        QString letters = m.captured(2);
+        bool all = true;
+        for (QChar &c : letters) {
+            switch (c.unicode()) {
+            case '0': c = QLatin1Char('O'); break;
+            case '1': c = QLatin1Char('I'); break;
+            case '2': c = QLatin1Char('Z'); break;
+            case '5': c = QLatin1Char('S'); break;
+            case '6': c = QLatin1Char('G'); break;
+            case '8': c = QLatin1Char('B'); break;
+            default: all = false; break;
+            }
+        }
+        if (!all)
+            continue;
+        for (auto it = codes.cbegin(); it != codes.cend(); ++it) {
+            if (it.value() < 2 || it.key().size() != letters.size() || letters.size() < 2)
+                continue;
+            int diff = 0;
+            for (int k = 0; k < letters.size(); ++k)
+                diff += letters[k] != it.key()[k];
+            if (diff <= 1) {
+                words[i].text = m.captured(1) + QLatin1Char('-') + letters + QLatin1Char('-') + m.captured(3);
+                break;
+            }
+        }
+    }
     QHash<QString, QString> codeFix;
     for (auto it = codes.cbegin(); it != codes.cend(); ++it) {
         if (it.value() > 1)
