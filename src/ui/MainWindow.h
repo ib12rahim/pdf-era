@@ -71,6 +71,7 @@ private slots:
     void onSearchHit(const era::SearchHit &hit, const era::SearchOptions &opts);
     void toggleTheme();
     void showAbout();
+    void toggleOpenWith();
     void showShortcuts();
 
 private:
@@ -180,7 +181,7 @@ private:
     QAction *aFind, *aSearch, *aFolderSearch, *aOcr, *aBatchOcr;
     QAction *aFirst, *aPrev, *aNext, *aLast, *aGoTo;
     QAction *aPaneBookmarks, *aPanePages, *aPaneLayers, *aPaneAttach, *aPaneSearch;
-    QAction *aTheme, *aFullScreen, *aAbout, *aShortcuts, *aCopy, *aSelectAll;
+    QAction *aTheme, *aFullScreen, *aAbout, *aOpenWith, *aShortcuts, *aCopy, *aSelectAll;
     QActionGroup *m_toolGroup = nullptr;
     QActionGroup *m_layoutGroup = nullptr;
 

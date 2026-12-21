@@ -239,6 +239,13 @@ void MainWindow::buildActions()
     aTheme = act(tr("Dark / Light"), QStringLiteral("theme"), QKeySequence(), tr("Switch between dark and light theme"));
     aFullScreen = act(tr("Full Screen"), QStringLiteral("new-window"), QKeySequence(Qt::Key_F11));
     aAbout = act(tr("About PDF ERA"), QStringLiteral("info"));
+    aOpenWith = act(tr("Add to \"Open with\""), QStringLiteral("open"), QKeySequence(),
+                    tr("List PDF ERA in the Windows \"Open with\" menu for PDF files"));
+    aOpenWith->setCheckable(true);
+    aOpenWith->setChecked(platform::isOpenWithRegistered());
+#ifndef _WIN32
+    aOpenWith->setVisible(false);
+#endif
     aShortcuts = act(tr("Keyboard Shortcuts"), QStringLiteral("help"), QKeySequence(Qt::Key_F1));
     aCopy = act(tr("Copy"), QStringLiteral("copy"), QKeySequence(), tr("Copy selected text"));
     aSelectAll = act(tr("Select All"), QString(), QKeySequence::SelectAll, tr("Select all text on the page"));
@@ -327,6 +334,7 @@ void MainWindow::buildActions()
         }
     });
     connect(aAbout, &QAction::triggered, this, &MainWindow::showAbout);
+    connect(aOpenWith, &QAction::triggered, this, &MainWindow::toggleOpenWith);
     connect(aShortcuts, &QAction::triggered, this, &MainWindow::showShortcuts);
     connect(aCopy, &QAction::triggered, this, [this] { if (auto v = currentView()) v->copySelection(); });
     connect(aSelectAll, &QAction::triggered, this, [this] {
@@ -745,6 +753,8 @@ void MainWindow::buildRibbon()
     help->beginGroup(tr("Help"));
     help->addLarge(aShortcuts);
     help->addLarge(aAbout);
+    help->beginGroup(tr("Windows"));
+    help->addLarge(aOpenWith);
     help->finish();
 
     // Format: contextual, shown while a comment is selected or a comment tool is active.
@@ -975,6 +985,7 @@ void MainWindow::buildStatusBar()
     optMenu->addActions({ aRotL, aRotR });
     optMenu->addSeparator();
     optMenu->addAction(aTheme);
+    optMenu->addAction(aOpenWith);
     options->setMenu(optMenu);
     h->addWidget(options);
     m_msgLabel = new QLabel(bar);
@@ -1794,6 +1805,23 @@ void MainWindow::showAbout()
                           "PDF ERA is licensed under AGPL-3.0; source: github.com/ib12rahim/pdf-era</p>")
                            .arg(QStringLiteral(ERA_VERSION)));
     box.exec();
+}
+
+void MainWindow::toggleOpenWith()
+{
+    const bool on = !platform::isOpenWithRegistered();
+    const bool ok = platform::registerOpenWith(on);
+    aOpenWith->setChecked(platform::isOpenWithRegistered());
+    if (!ok) {
+        QMessageBox::warning(this, tr("PDF ERA"), tr("Windows did not accept the \"Open with\" entries."));
+        return;
+    }
+    QMessageBox::information(this, tr("PDF ERA"),
+                             on ? tr("PDF ERA now appears under right-click > Open with for PDF files.\n\n"
+                                     "To make it the default, choose Open with > Choose another app > PDF ERA "
+                                     "and tick \"Always\". If you move the portable folder, run PDF ERA once "
+                                     "from its new place and the entries follow it.")
+                                : tr("PDF ERA has been removed from the \"Open with\" menu."));
 }
 
 void MainWindow::showShortcuts()

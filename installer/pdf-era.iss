@@ -54,7 +54,18 @@ Root: HKA; Subkey: "Software\Classes\PDFERA.Document"; ValueType: string; ValueN
 Root: HKA; Subkey: "Software\Classes\PDFERA.Document\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: "{app}\{#MyAppExe},0"; Tasks: openwith
 Root: HKA; Subkey: "Software\Classes\PDFERA.Document\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExe}"" ""%1"""; Tasks: openwith
 Root: HKA; Subkey: "Software\Classes\.pdf\OpenWithProgids"; ValueType: none; ValueName: "PDFERA.Document"; Flags: uninsdeletevalue; Tasks: openwith
-Root: HKA; Subkey: "Software\Classes\Applications\{#MyAppExe}\SupportedTypes"; ValueType: string; ValueName: ".pdf"; ValueData: ""; Flags: uninsdeletekey; Tasks: openwith
+Root: HKA; Subkey: "Software\Classes\PDFERA.Document\Application"; ValueType: string; ValueName: "ApplicationName"; ValueData: "{#MyAppName}"; Tasks: openwith
+; Windows 11 hides an Applications entry that has no open command.
+Root: HKA; Subkey: "Software\Classes\Applications\{#MyAppExe}"; ValueType: string; ValueName: "FriendlyAppName"; ValueData: "{#MyAppName}"; Flags: uninsdeletekey; Tasks: openwith
+Root: HKA; Subkey: "Software\Classes\Applications\{#MyAppExe}\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: "{app}\{#MyAppExe},0"; Tasks: openwith
+Root: HKA; Subkey: "Software\Classes\Applications\{#MyAppExe}\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExe}"" ""%1"""; Tasks: openwith
+Root: HKA; Subkey: "Software\Classes\Applications\{#MyAppExe}\SupportedTypes"; ValueType: string; ValueName: ".pdf"; ValueData: ""; Tasks: openwith
+; Listed in Settings > Apps > Default apps.
+Root: HKA; Subkey: "Software\PDF ERA\Capabilities"; ValueType: string; ValueName: "ApplicationName"; ValueData: "{#MyAppName}"; Flags: uninsdeletekey; Tasks: openwith
+Root: HKA; Subkey: "Software\PDF ERA\Capabilities"; ValueType: string; ValueName: "ApplicationDescription"; ValueData: "PDF reader, search and OCR for engineering documents"; Tasks: openwith
+Root: HKA; Subkey: "Software\PDF ERA\Capabilities\FileAssociations"; ValueType: string; ValueName: ".pdf"; ValueData: "PDFERA.Document"; Tasks: openwith
+Root: HKA; Subkey: "Software\RegisteredApplications"; ValueType: string; ValueName: "{#MyAppName}"; ValueData: "Software\PDF ERA\Capabilities"; Flags: uninsdeletevalue; Tasks: openwith
+Root: HKA; Subkey: "Software\Microsoft\Windows\CurrentVersion\App Paths\{#MyAppExe}"; ValueType: string; ValueName: ""; ValueData: "{app}\{#MyAppExe}"; Flags: uninsdeletekey
 
 [Run]
 Filename: "{app}\{#MyAppExe}"; Description: "{cm:LaunchProgram,PDF ERA}"; Flags: nowait postinstall skipifsilent

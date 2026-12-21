@@ -69,6 +69,7 @@ int main(int argc, char **argv)
         QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, data);
         TextIndex::setCacheDir(data + QStringLiteral("/index"));
         platform::installCrashHandler(data + QStringLiteral("/crashes"));
+        platform::refreshOpenWithPath();
     } else {
         platform::installCrashHandler(QStandardPaths::writableLocation(QStandardPaths::AppLocalDataLocation)
                                       + QStringLiteral("/crashes"));
