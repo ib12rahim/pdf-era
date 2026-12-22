@@ -48,6 +48,9 @@ struct OcrReport {
     QString output;
 };
 
+// Letters of an instrument tag (PIT, PSV, ZSO ...).
+bool isInstrumentCode(const QString &letters);
+
 class OcrEngine {
 public:
     using Progress = std::function<void(int pageIndex, int pageCount, int percent, const QString &msg)>;

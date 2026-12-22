@@ -234,6 +234,12 @@ jobs:
           }
           $o = & $cli search dist/bubbles_OCR.pdf "LLL" 2>&1 | Out-String
           Check ($o -match 'TOTAL 0') "no LLL reading"
+          # Vendor drawings lettered with hairline pen strokes: read from the strokes, every tag exact.
+          $o = & $cli ocr tests/data/strokes.pdf dist/strokes_OCR.pdf --lang eng --mode drawing --tessdata dist/PDF-ERA/tessdata 2>&1 | Out-String; Write-Host $o
+          foreach ($tag in @("PSV 716A", "PDIT 8100A", "LSHH-700A", "ZSO813A", "TI 705A", "HAP-820A", "3*-570B10-040-FG-0705A-1*ET", "1/2*-570T73-0.049*-DC-0811A-1*ET")) {
+            $o = & $cli search dist/strokes_OCR.pdf $tag 2>&1 | Out-String
+            Check ($o -match 'TOTAL 1') "pen-stroke lettering $tag"
+          }
           # Earlier hidden OCR text is replaced; line numbers and tags are read whole.
           $o = & $cli ocr tests/data/oldocr.pdf dist/oldocr_OCR.pdf --lang eng --mode drawing --tessdata dist/PDF-ERA/tessdata 2>&1 | Out-String; Write-Host $o
           Check ($o -match 'hidden_removed [1-9]') "earlier hidden OCR text removed"

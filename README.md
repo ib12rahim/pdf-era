@@ -10,6 +10,8 @@ built for Windows with a Foxit-style interface.
 - Quick find (Ctrl+F) and advanced search (Ctrl+Shift+F) in the current document, all open documents or a whole folder,
   with wildcards (`*-UT-00?`), regular expressions, whole words, case and diacritic options; searches AutoCAD SHX text
   stored as hidden comments; folder text index cached for instant repeat searches; export results to CSV
+- CAD lettering drawn as pen strokes (AutoCAD "simplex", as on Solar Turbines P&IDs) is read from the strokes themselves,
+  without OCR guessing: instrument bubbles, line numbers, valve tags, vertical and angled text
 - OCR for scanned drawings and documents (English and Arabic): text-line detection for P&IDs, vertical text,
   ruled-line removal, tag-grammar correction; writes an invisible text layer readable by Foxit, PDF-XChange and Adobe
 

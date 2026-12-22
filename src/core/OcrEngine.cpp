@@ -1,6 +1,7 @@
 #include "OcrEngine.h"
 #include "TextIndex.h"
 #include "GlyphlessFont.h"
+#include "StrokeText.h"
 
 #include <tesseract/baseapi.h>
 
@@ -761,6 +762,29 @@ QStringList fixBubbleRows(QStringList rows)
     return rows;
 }
 
+// Paint a (slightly enlarged) quad white.
+void whiteOut(std::vector<uint8_t> &img, int w, int h, const QPolygonF &q, double pad)
+{
+    if (q.size() != 4)
+        return;
+    QPointF u = q[1] - q[0], v = q[3] - q[0];
+    const double lu = std::hypot(u.x(), u.y()), lv = std::hypot(v.x(), v.y());
+    if (lu < 1e-6 || lv < 1e-6)
+        return;
+    u /= lu;
+    v /= lv;
+    const QRectF b = q.boundingRect().adjusted(-pad - 1, -pad - 1, pad + 1, pad + 1);
+    const int xa = qMax(0, qFloor(b.left())), xb = qMin(w - 1, qCeil(b.right()));
+    const int ya = qMax(0, qFloor(b.top())), yb = qMin(h - 1, qCeil(b.bottom()));
+    for (int y = ya; y <= yb; ++y)
+        for (int x = xa; x <= xb; ++x) {
+            const QPointF d = QPointF(x + 0.5, y + 0.5) - q[0];
+            const double a = QPointF::dotProduct(d, u), c = QPointF::dotProduct(d, v);
+            if (a >= -pad && a <= lu + pad && c >= -pad && c <= lv + pad)
+                img[size_t(y) * w + x] = 255;
+        }
+}
+
 double polyArea(const QRectF &r) { return qMax(0.0, r.width()) * qMax(0.0, r.height()); }
 
 struct Candidate {
@@ -838,6 +862,17 @@ static bool isFunctionCode(const QString &t)
         return s;
     }();
     return codes.contains(t);
+}
+
+// Codes used on vendor P&IDs (Solar Turbines) besides the common ones, for tags stacked without a circle.
+bool isInstrumentCode(const QString &t)
+{
+    static const QSet<QString> more = { QStringLiteral("SP"), QStringLiteral("TP"), QStringLiteral("ASV"), QStringLiteral("ASC"), QStringLiteral("HBV"),
+                                        QStringLiteral("ZIO"), QStringLiteral("ZIC"), QStringLiteral("ZIP"), QStringLiteral("YIC"),
+                                        QStringLiteral("HSA"), QStringLiteral("CSA"), QStringLiteral("CTA"), QStringLiteral("DTG"),
+                                        QStringLiteral("LAHH"), QStringLiteral("LALL"), QStringLiteral("PAHH"), QStringLiteral("PALL"),
+                                        QStringLiteral("TAHH"), QStringLiteral("TALL"), QStringLiteral("XFA") };
+    return isFunctionCode(t) || more.contains(t);
 }
 
 static QVector<GlyphRow> readBubbleGlyphs(tesseract::TessBaseAPI *api, const std::vector<uint8_t> &img, int bw, int bh,
@@ -1647,6 +1682,24 @@ static QVector<OcrWord> recognizeWithSession(TessSession &s, fz_context *ctx, fz
         return result;
     }
 
+    // CAD lettering drawn as pen strokes is read from the strokes themselves; the picture reader below then only
+    // sees what is left (scans, logos, stamps, other lettering).
+    QVector<StrokeWord> strokeWords;
+    bool readStrokes = true;
+#ifdef ERA_OCR_DEBUG_BUILD
+    if (qEnvironmentVariableIsSet("ERA_NO_STROKES"))
+        readStrokes = false;
+#endif
+    if (readStrokes) {
+        StrokeTextStats st;
+        strokeWords = readStrokeText(ctx, list, isInstrumentCode, &st);
+#ifdef ERA_OCR_DEBUG_BUILD
+        if (qEnvironmentVariableIsSet("ERA_OCR_DEBUG"))
+            qWarning("strokes %d, in letters %d, circles %d, words %d", st.strokes, st.used, st.circles, int(strokeWords.size()));
+#endif
+    }
+    const bool strokeDrawing = strokeWords.size() >= 40;
+
     const int dpi = modeDpi(o);
     const double scale = dpi / 72.0;
     const QRectF qb(bounds.x0, bounds.y0, bounds.x1 - bounds.x0, bounds.y1 - bounds.y0);
@@ -1683,6 +1736,15 @@ static QVector<OcrWord> recognizeWithSession(TessSession &s, fz_context *ctx, fz
             fz_var(pix);
             fz_var(dev);
             bool rok = true;
+            // Hairlines (vector drawings) come out as one faint pixel; give them the weight of a printed stroke.
+            const float thinnest = fz_graphics_min_line_width(ctx);
+            float hair = 2.0f;
+#ifdef ERA_OCR_DEBUG_BUILD
+            if (qEnvironmentVariableIsSet("ERA_HAIR"))
+                hair = qEnvironmentVariable("ERA_HAIR").toFloat();
+#endif
+            if (drawing)
+                fz_set_graphics_min_line_width(ctx, hair);
             fz_try(ctx)
             {
                 fz_irect ib = fz_make_irect(x0, y0, x0 + tw, y0 + th);
@@ -1695,6 +1757,7 @@ static QVector<OcrWord> recognizeWithSession(TessSession &s, fz_context *ctx, fz
             }
             fz_always(ctx)
             {
+                fz_set_graphics_min_line_width(ctx, thinnest);
                 fz_drop_device(ctx, dev);
                 fz_drop_pixmap(ctx, pix);
             }
@@ -1706,6 +1769,20 @@ static QVector<OcrWord> recognizeWithSession(TessSession &s, fz_context *ctx, fz
             QVector<QRect> bubbles;
             if (drawing)
                 bubbles = findBubbles(buf, tw, th, dpi);
+            // Lettering already read from its strokes is painted out.
+            for (const StrokeWord &w : std::as_const(strokeWords)) {
+                const QVector<QPolygonF> quads = w.rowQuads.isEmpty() ? QVector<QPolygonF>{ w.quad } : w.rowQuads;
+                for (const QPolygonF &q : quads) {
+                    QPolygonF d;
+                    for (const QPointF &p : q)
+                        d << QPointF((p.x() - qb.x()) * scale - x0, (p.y() - qb.y()) * scale - y0);
+                    whiteOut(buf, tw, th, d, 0.16 * w.height * scale);
+                    if (!w.rows.isEmpty())
+                        for (int k = int(bubbles.size()) - 1; k >= 0; --k)
+                            if (bubbles[k].contains(d.boundingRect().center().toPoint()))
+                                bubbles.removeAt(k);
+                }
+            }
             if (drawing && o.removeLines)
                 removeLongLines(buf, tw, th, qRound(dpi * 0.30)); // runs longer than 7.6 mm
 
@@ -1730,6 +1807,9 @@ static QVector<OcrWord> recognizeWithSession(TessSession &s, fz_context *ctx, fz
                     float minConf = lineMode ? 20.0f : (rot ? 60.0f : (drawing ? 30.0f : 10.0f));
                     if (looksLikeTag(text))
                         minConf = lineMode ? 5.0f : (rot ? 35.0f : 10.0f);
+                    // On a drawing whose lettering was read from its strokes, what is left is mostly symbols.
+                    if (strokeDrawing && (conf < 75 || an < 3))
+                        continue;
                     if (conf < minConf)
                         continue;
                     if (rot && (text.size() < 2 || an * 2 < text.size()))
@@ -2065,7 +2145,8 @@ static QVector<OcrWord> recognizeWithSession(TessSession &s, fz_context *ctx, fz
                 }
                 // Second opinion: Tesseract's own sparse-text layout on the whole tile. Overlaps with the
                 // line readings are resolved below by confidence.
-                if (!(cancel && cancel->load())) {
+                // Not needed where the lettering was read from its strokes.
+                if (!strokeDrawing && !(cancel && cancel->load())) {
                     s.api->SetPageSegMode(tesseract::PSM_SPARSE_TEXT);
                     s.api->SetImage(buf.data(), tw, th, 1, tw);
                     s.api->SetSourceResolution(dpi);
@@ -2208,6 +2289,16 @@ static QVector<OcrWord> recognizeWithSession(TessSession &s, fz_context *ctx, fz
     }
     fz_drop_display_list(ctx, list);
     cleanCodes(result);
+    for (const StrokeWord &w : std::as_const(strokeWords)) {
+        OcrWord x;
+        x.text = w.text;
+        x.quad = w.quad;
+        x.confidence = 99;
+        x.rotation = std::abs(w.angle) <= 45 ? 0 : (w.angle < 0 ? 90 : 270);
+        x.rows = w.rows;
+        x.rowQuads = w.rowQuads;
+        result.push_back(std::move(x));
+    }
     return result;
 }
 
@@ -2332,6 +2423,9 @@ static pdf_obj *createGlyphlessFont(fz_context *ctx, pdf_document *doc, const QS
     return type0;
 }
 
+// Page dictionary mark of the reader that wrote the hidden text; raised when the reader learns something new.
+constexpr int kOcrVersion = 2;
+
 static bool writeLayer(fz_context *ctx, pdf_document *doc, int pageNo, const QVector<OcrWord> &words,
                        pdf_obj *fontRef, bool unicodeFont, QString *error)
 {
@@ -2445,6 +2539,7 @@ static bool writeLayer(fz_context *ctx, pdf_document *doc, int pageNo, const QVe
         if (!fonts)
             fonts = pdf_dict_put_dict(ctx, res, PDF_NAME(Font), 2);
         pdf_dict_puts(ctx, fonts, "FERAOCR", fontRef);
+        pdf_dict_puts_drop(ctx, pageObj, "ERAOcrVersion", pdf_new_int(ctx, kOcrVersion));
 
         // Contents: [q-stream, original..., our stream]
         fz_buffer *qb = fz_new_buffer_from_copied_data(ctx, reinterpret_cast<const unsigned char *>("q\n"), 2);
@@ -2570,6 +2665,26 @@ static int stripHiddenText(fz_context *ctx, pdf_document *doc, int pageNo)
     return removed;
 }
 
+static QVector<StrokeWord> strokeWordsOf(fz_context *ctx, fz_document *doc, int pageNo)
+{
+    fz_display_list *list = nullptr;
+    fz_page *page = nullptr;
+    fz_var(list);
+    fz_var(page);
+    fz_try(ctx)
+    {
+        page = fz_load_page(ctx, doc, pageNo);
+        list = fz_new_display_list_from_page_contents(ctx, page);
+    }
+    fz_always(ctx)
+        fz_drop_page(ctx, page);
+    fz_catch(ctx)
+        return {};
+    const QVector<StrokeWord> w = readStrokeText(ctx, list, isInstrumentCode);
+    fz_drop_display_list(ctx, list);
+    return w;
+}
+
 OcrReport OcrEngine::ocrFile(const QString &input, const QString &output, const OcrOptions &oIn,
                              const std::atomic<bool> *cancel, const Progress &progress)
 {
@@ -2641,6 +2756,11 @@ OcrReport OcrEngine::ocrFile(const QString &input, const QString &output, const 
                         pdf_obj *po = pdf_lookup_page_obj(ctx, pdf, p);
                         pdf_obj *fonts = pdf_dict_getl(ctx, po, PDF_NAME(Resources), PDF_NAME(Font), nullptr);
                         read = pdf_dict_gets(ctx, fonts, "FERAOCR") != nullptr;
+                        // Pages read before the pen-stroke reader existed are read again (their old hidden text
+                        // is replaced); vendor drawings gave almost nothing then.
+                        if (read && o.replaceHiddenText && pdf_to_int(ctx, pdf_dict_gets(ctx, po, "ERAOcrVersion")) < kOcrVersion
+                            && !strokeWordsOf(ctx, doc, p).isEmpty())
+                            read = false;
                     }
                     fz_catch(ctx) {}
                 }
@@ -2664,7 +2784,12 @@ OcrReport OcrEngine::ocrFile(const QString &input, const QString &output, const 
                 fz_always(ctx)
                     fz_drop_page(ctx, pg);
                 fz_catch(ctx) {}
-                if (count >= 20) {
+                // A little real text (title block, stamp) on a drawing lettered with pen strokes is no reason to skip it.
+                int drawn = 0;
+                if (count >= 20)
+                    for (const StrokeWord &w : strokeWordsOf(ctx, doc, p))
+                        drawn += alnumCount(w.text);
+                if (count >= 20 && drawn < 2 * count) {
                     ++rep.pagesSkipped;
                     continue;
                 }

@@ -3,6 +3,7 @@
 #include "core/PdfDocument.h"
 #include "core/TextIndex.h"
 #include "core/OcrEngine.h"
+#include "core/StrokeText.h"
 #include "core/CrashHandler.h"
 
 #include <QGuiApplication>
@@ -27,6 +28,7 @@ static int usage()
            "era-cli render <pdf> <page1> <zoom> <out.png> [rotation]\n"
            "era-cli search <pdf|folder> <query> [--regex] [--case] [--whole] [--no-comments] [--bookmarks]\n"
            "era-cli ocr <in.pdf> <out.pdf> [--lang eng+ara] [--mode fast|high|drawing] [--pages 1,2,5-7] [--tessdata dir] [--no-skip] [--keep-hidden]\n"
+           "era-cli strokes <pdf> [pages]\n"
            "era-cli hastext <pdf>\n";
     out.flush();
     return 2;
@@ -664,6 +666,38 @@ int main(int argc, char **argv)
         for (int i = 0; i < d->pageCount(); ++i)
             with += d->pageHasText(tctx(), i) ? 1 : 0;
         out << "pages_with_text " << with << " of " << d->pageCount() << "\n";
+        return 0;
+    }
+    // Words read straight from the pen strokes of CAD lettering, one per line: page, box, angle, text.
+    if (cmd == QLatin1String("strokes")) {
+        fz_context *ctx = tctx();
+        fz_document *doc = nullptr;
+        const QByteArray path = fzPath(a[2]);
+        const QVector<int> want = a.size() > 3 ? parsePages(a[3]) : QVector<int>();
+        fz_try(ctx)
+            doc = fz_open_document(ctx, path.constData());
+        fz_catch(ctx)
+        {
+            out << "ERROR " << fz_caught_message(ctx) << "\n";
+            return 1;
+        }
+        for (int i = 0; i < fz_count_pages(ctx, doc); ++i) {
+            if (!want.isEmpty() && !want.contains(i))
+                continue;
+            fz_display_list *list = fz_new_display_list_from_page_number(ctx, doc, i);
+            const qint64 t0 = t.elapsed();
+            StrokeTextStats st;
+            const QVector<StrokeWord> words = readStrokeText(ctx, list, isInstrumentCode, &st);
+            fz_drop_display_list(ctx, list);
+            out << "PAGE " << i + 1 << " words " << words.size() << " strokes " << st.strokes << " used " << st.used
+                << " circles " << st.circles << " ms " << t.elapsed() - t0 << "\n";
+            for (const StrokeWord &w : words) {
+                const QRectF r = w.quad.boundingRect();
+                out << i + 1 << "\t" << r.left() << "\t" << r.top() << "\t" << r.right() << "\t" << r.bottom() << "\t"
+                    << qRound(w.angle) << "\t" << w.text << "\n";
+            }
+        }
+        fz_drop_document(ctx, doc);
         return 0;
     }
     if (cmd == QLatin1String("ocr") && a.size() >= 4) {
