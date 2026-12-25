@@ -29,6 +29,11 @@
 #include <functional>
 #include "ui/Panes.h"
 #include "ui/CommentPanes.h"
+#include "ui/OcrDialog.h"
+#include "ui/OcrReportDialog.h"
+#include <QFileInfo>
+#include <QLabel>
+#include <QTreeWidget>
 #include <cstdio>
 #include <cstdlib>
 
@@ -516,6 +521,112 @@ int main(int argc, char **argv)
                     ink += img.pixelColor(x, y).lightness() < 128 ? 1 : 0;
         }
         check(sd && sd->pageCount() >= 1 && ink > 300, qPrintable(QStringLiteral("summary drawn (%1 dark samples)").arg(ink)));
+    }
+
+    // 16. OCR page check: "Check Pages First" lists the bad pages of weak.pdf, a double click opens the page, and
+    // "Recognize Pages" starts the OCR dialog with them.
+    const QString weakSrc = QFileInfo(QString::fromLocal8Bit(argv[1])).absolutePath() + QStringLiteral("/weak.pdf");
+    if (QFileInfo::exists(weakSrc) && !OcrEngine::availableLanguages(OcrEngine::defaultTessdata()).isEmpty()) {
+        const QString weak = out + QStringLiteral("/weak.pdf");
+        QFile::remove(weak);
+        QFile::copy(weakSrc, weak);
+        w.openFile(weak);
+        QTest::qWait(400);
+        // Press a button in the OCR dialog when it opens.
+        QString pagesShown;
+        auto answer = [&](const QString &button, const QString &shot) {
+            auto *t = new QTimer(&w);
+            QObject::connect(t, &QTimer::timeout, &w, [&, t, button, shot] {
+                auto *d = qobject_cast<OcrDialog *>(QApplication::activeModalWidget());
+                if (!d)
+                    return;
+                t->stop();
+                t->deleteLater();
+                d->grab().save(out + shot);
+                for (QLineEdit *e : d->findChildren<QLineEdit *>())
+                    pagesShown = e->text();
+                for (QPushButton *b : d->findChildren<QPushButton *>())
+                    if (b->text().remove(QLatin1Char('&')) == button) {
+                        b->click();
+                        return;
+                    }
+                printf("FAIL no button %s\n", qPrintable(button));
+                ++g_fails;
+                d->reject();
+            });
+            t->start(100);
+        };
+        answer(QStringLiteral("Check Pages First"), QStringLiteral("/14_ocr_dialog.png"));
+        if (QAction *a = action("Recognize Text (OCR)"))
+            a->trigger();
+        OcrReportDialog *rep = nullptr;
+        for (int i = 0; i < 1200 && !(rep && rep->isVisible()); ++i) {
+            QTest::qWait(100);
+            rep = w.findChild<OcrReportDialog *>();
+        }
+        check(rep && rep->isVisible(), "page check opens the report");
+        if (rep) {
+            auto *list = rep->findChild<QTreeWidget *>();
+            QStringList bad;
+            for (int i = 0; i < list->topLevelItemCount(); ++i)
+                bad << list->topLevelItem(i)->text(1);
+            check(bad == QStringList({ QStringLiteral("2"), QStringLiteral("5"), QStringLiteral("6"), QStringLiteral("7"),
+                                       QStringLiteral("9"), QStringLiteral("10") }),
+                  qPrintable(QStringLiteral("pages listed: %1").arg(bad.join(QLatin1Char(' ')))));
+            QTest::qWait(200);
+            rep->grab().save(out + QStringLiteral("/15_ocr_report.png"));
+            emit list->itemActivated(list->topLevelItem(2), 0);
+            QTest::qWait(1200);
+            PageView *wv = nullptr;
+            for (PageView *x : w.findChildren<PageView *>())
+                if (x->isVisible())
+                    wv = x;
+            check(wv && wv->currentPage() == 5, "double click goes to the page");
+            w.grab().save(out + QStringLiteral("/16_ocr_page.png"));
+            QString cerr;
+            check(rep->writeCsv(out + QStringLiteral("/pages.csv"), &cerr), "page list saved as CSV");
+            answer(QStringLiteral("Cancel"), QStringLiteral("/17_ocr_again.png"));
+            for (QPushButton *b : rep->findChildren<QPushButton *>())
+                if (b->text() == QLatin1String("Recognize Pages..."))
+                    b->click();
+            check(pagesShown == QLatin1String("2, 5-7, 9-10"), qPrintable(QStringLiteral("pages to read again: %1").arg(pagesShown)));
+            rep->close();
+        }
+        check(QFileInfo(weak).size() == QFileInfo(weakSrc).size(), "the check does not change the file");
+        // A real run on one bad page: the result opens as a new file and the report says how it went.
+        for (int i = 0; i < 100 && !w.openFile(weak, 1); ++i)
+            QTest::qWait(50);
+        auto *pick = new QTimer(&w);
+        QObject::connect(pick, &QTimer::timeout, &w, [&w, pick] {
+            auto *d = qobject_cast<OcrDialog *>(QApplication::activeModalWidget());
+            if (!d)
+                return;
+            pick->stop();
+            pick->deleteLater();
+            d->setPages({ 1 });
+            for (QPushButton *b : d->findChildren<QPushButton *>())
+                if (b->text().remove(QLatin1Char('&')) == QLatin1String("Recognize")) {
+                    b->click();
+                    return;
+                }
+        });
+        pick->start(100);
+        if (QAction *a = action("Recognize Text (OCR)"))
+            a->trigger();
+        for (int i = 0; i < 1200 && !(rep && rep->isVisible()); ++i)
+            QTest::qWait(100);
+        QTreeWidget *list = rep ? rep->findChild<QTreeWidget *>() : nullptr;
+        check(rep && rep->isVisible() && rep->windowTitle() == QLatin1String("OCR Page Report") && list
+                  && list->topLevelItemCount() == 1 && (list->topLevelItem(0)->text(2) == QLatin1String("Partly read")
+                      || list->topLevelItem(0)->text(2) == QLatin1String("Read poorly")),
+              "the report opens after OCR");
+        check(QFileInfo::exists(out + QStringLiteral("/weak_OCR.pdf")), "OCR result saved as a new file");
+        if (rep) {
+            rep->grab().save(out + QStringLiteral("/18_ocr_result.png"));
+            rep->close();
+        }
+    } else {
+        printf("SKIP OCR page check (no language data next to the program)\n");
     }
 
     printf("FAILS %d\n", g_fails);

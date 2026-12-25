@@ -14,6 +14,8 @@ built for Windows with a Foxit-style interface.
   without OCR guessing: instrument bubbles, line numbers, valve tags, vertical and angled text
 - OCR for scanned drawings and documents (English and Arabic): text-line detection for P&IDs, vertical text,
   ruled-line removal, tag-grammar correction; writes an invisible text layer readable by Foxit, PDF-XChange and Adobe
+- OCR page report: lists the pages that could not be read well, with the cause (low resolution, blurred, faint, tilted,
+  upside down ...) and marks the doubtful places; "Check Pages First" finds them before OCR by reading a sample of each page
 
 Planned: Phase 2 comments and markup, Phase 3 content and page editing, Phase 4 P&ID tools (reference line,
 system-limit and test-pack colouring with legend, measurement, custom stamps).

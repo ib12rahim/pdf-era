@@ -218,6 +218,7 @@ jobs:
           Check ($LASTEXITCODE -eq 0 -and $o -match 'FAILS 0') "P&ID tools self-test $bad"
           $env:QT_QPA_PLATFORM = 'offscreen'
           New-Item -ItemType Directory -Force dist/gui | Out-Null
+          Copy-Item -Recurse -Force dist/PDF-ERA/tessdata build/Release/tessdata
           $o = & build/Release/era-guitest.exe tests/data/sample.pdf dist/gui 2>&1 | Out-String; Write-Host $o
           $bad = ($o -split "`n" | Where-Object { $_ -match '^FAIL' }) -join '; '
           Check ($LASTEXITCODE -eq 0 -and $o -match 'FAILS 0') "GUI comment tools self-test (exit $LASTEXITCODE) $bad"
@@ -240,6 +241,13 @@ jobs:
             $o = & $cli search dist/strokes_OCR.pdf $tag 2>&1 | Out-String
             Check ($o -match 'TOTAL 1') "pen-stroke lettering $tag"
           }
+          # Page report: good pages are not flagged, bad scans are, each with its cause.
+          $o = & $cli ocr-check tests/data/weak.pdf - --lang eng --mode drawing --tessdata dist/PDF-ERA/tessdata 2>&1 | Out-String; Write-Host $o
+          foreach ($q in @("PAGE 1 good", "PAGE 2 (check|poor) .*resolution", "PAGE 3 good", "PAGE 4 blank", "PAGE 5 poor .*Blurred", "PAGE 6 poor .*upside down", "PAGE 7 (check|poor) .*tilted", "PAGE 8 good", "PAGE 9 check .*picture", "PAGE 10 poor .*on its side")) {
+            Check ($o -match $q) "page check: $q"
+          }
+          $o = & $cli ocr tests/data/weak.pdf dist/weak_OCR.pdf --pages 1,6 --lang eng --mode drawing --tessdata dist/PDF-ERA/tessdata 2>&1 | Out-String; Write-Host $o
+          Check ($o -match 'PAGE 1 good' -and $o -match 'PAGE 6 poor .*upside down') "page report after OCR"
           # Earlier hidden OCR text is replaced; line numbers and tags are read whole.
           $o = & $cli ocr tests/data/oldocr.pdf dist/oldocr_OCR.pdf --lang eng --mode drawing --tessdata dist/PDF-ERA/tessdata 2>&1 | Out-String; Write-Host $o
           Check ($o -match 'hidden_removed [1-9]') "earlier hidden OCR text removed"

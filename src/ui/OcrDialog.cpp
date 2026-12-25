@@ -1,4 +1,5 @@
 #include "OcrDialog.h"
+#include "OcrReportDialog.h"
 
 #include <QVBoxLayout>
 #include <QHBoxLayout>
@@ -134,7 +135,15 @@ OcrDialog::OcrDialog(int pageCount, int currentPage, const QString &tessdata, QW
 
     auto *bb = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, this);
     bb->button(QDialogButtonBox::Ok)->setText(tr("Recognize"));
+    m_check = bb->addButton(tr("Check Pages First"), QDialogButtonBox::ActionRole);
+    m_check->setAutoDefault(false);
+    m_check->setToolTip(tr("Quick look for pages that may fail: reads a sample of each page. Nothing is changed."));
     v->addWidget(bb);
+    connect(m_check, &QPushButton::clicked, this, [this, bb] {
+        m_checkOnly = true;
+        bb->button(QDialogButtonBox::Ok)->click();
+        m_checkOnly = result() == QDialog::Accepted; // the input was not valid: stay open
+    });
     connect(bb, &QDialogButtonBox::rejected, this, &QDialog::reject);
     connect(bb, &QDialogButtonBox::accepted, this, [this] {
         if (!m_eng->isChecked() && !m_ara->isChecked()) {
@@ -194,6 +203,18 @@ OcrOptions OcrDialog::options() const
     }
     o.pages = pages;
     return o;
+}
+
+void OcrDialog::hideCheck()
+{
+    m_check->hide();
+}
+
+void OcrDialog::setPages(const QVector<int> &pages)
+{
+    m_rangeEdit->setText(OcrReportDialog::pageList(pages));
+    m_range->setChecked(true);
+    m_skip->setChecked(false);
 }
 
 bool OcrDialog::saveAsNewFile() const

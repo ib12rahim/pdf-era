@@ -14,6 +14,7 @@
 #include <QImage>
 #include <QSet>
 #include <QPainter>
+#include <array>
 #include <cmath>
 #include <climits>
 #include <mutex>
@@ -1640,10 +1641,418 @@ static void rereadLineNumbers(TessSession &s, fz_context *ctx, fz_display_list *
     words = std::move(out);
 }
 
+// Average confidence below which a page is marked "Check" and "Poor". Measured on sheets of known text scanned at 50 to
+// 300 dpi, blurred, tilted, faint and speckled: above kCheckConfidence nearly every tag was read whole, below
+// kPoorConfidence most were lost. The page check reads each line once only, so its values run lower.
+constexpr int kCheckConfidence = 82, kPoorConfidence = 66;
+constexpr int kSampleCheckConfidence = 75, kSamplePoorConfidence = 55;
+// A single word is marked on the page below this.
+constexpr int kWeakWord = 55;
+
+// ---------------------------------------------------------------------------
+// Page quality: which pages could not be read, and why
+
+struct SeenLine {
+    QRectF box;          // page space
+    bool vertical = false;
+    int letters = 0;     // letters and digits read there, whatever their confidence
+    double conf = 0;     // average over those letters
+};
+
+// What the reader saw of one page, filled in while it reads.
+struct PageProbe {
+    std::array<qint64, 256> hist {};  // grey levels of the page picture
+    QVector<SeenLine> lines;
+    bool tileFailed = false;          // part of the page could not be drawn
+};
+
+struct ScanInfo {
+    double area = 0;      // page area under pictures, square points
+    double dpiArea = 0;   // area-weighted resolution
+    double dpi() const { return area > 0 ? dpiArea / area : 0; }
+};
+
+struct ScanDevice {
+    fz_device super;
+    ScanInfo *info;
+};
+
+static void addPicture(fz_device *dev, fz_image *img, fz_matrix m)
+{
+    const double w = std::hypot(m.a, m.b), h = std::hypot(m.c, m.d);
+    if (!img || w < 36 || h < 6) // logos and symbols say nothing about the scan
+        return;
+    ScanInfo *i = reinterpret_cast<ScanDevice *>(dev)->info;
+    const double dpi = qMin(img->w * 72.0 / w, img->h * 72.0 / h);
+    i->area += w * h;
+    i->dpiArea += w * h * dpi;
+}
+
+// Resolution of the scanned picture that fills the page; 0 when the page is not a scan.
+static int scanResolution(fz_context *ctx, fz_display_list *list, fz_rect bounds)
+{
+    ScanInfo info;
+    ScanDevice *dev = nullptr;
+    fz_var(dev);
+    fz_try(ctx)
+    {
+        dev = fz_new_derived_device(ctx, ScanDevice);
+        dev->super.fill_image = [](fz_context *, fz_device *d, fz_image *img, fz_matrix m, float, fz_color_params) {
+            addPicture(d, img, m);
+        };
+        dev->super.fill_image_mask = [](fz_context *, fz_device *d, fz_image *img, fz_matrix m, fz_colorspace *,
+                                        const float *, float, fz_color_params) { addPicture(d, img, m); };
+        dev->info = &info;
+        fz_run_display_list(ctx, list, &dev->super, fz_identity, fz_infinite_rect, nullptr);
+        fz_close_device(ctx, &dev->super);
+    }
+    fz_always(ctx)
+        fz_drop_device(ctx, reinterpret_cast<fz_device *>(dev));
+    fz_catch(ctx)
+        return 0;
+    const double page = double(bounds.x1 - bounds.x0) * (bounds.y1 - bounds.y0);
+    return info.area > 0.4 * page ? qRound(info.dpi()) : 0;
+}
+
+// Grey picture of a page area at a resolution. False when it cannot be drawn.
+static bool drawArea(fz_context *ctx, fz_display_list *list, const QRectF &r, double dpi, float hair,
+                     std::vector<uint8_t> *buf, int *w, int *h)
+{
+    const double scale = dpi / 72.0;
+    *w = qMax(1, qCeil(r.width() * scale));
+    *h = qMax(1, qCeil(r.height() * scale));
+    buf->assign(size_t(*w) * *h, 255);
+    fz_pixmap *pix = nullptr;
+    fz_device *dev = nullptr;
+    fz_var(pix);
+    fz_var(dev);
+    bool ok = true;
+    const float thinnest = fz_graphics_min_line_width(ctx);
+    fz_set_graphics_min_line_width(ctx, hair);
+    fz_try(ctx)
+    {
+        const fz_irect ib = fz_make_irect(0, 0, *w, *h);
+        pix = fz_new_pixmap_with_bbox_and_data(ctx, fz_device_gray(ctx), ib, nullptr, 0, buf->data());
+        fz_clear_pixmap_with_value(ctx, pix, 255);
+        dev = fz_new_draw_device(ctx, fz_identity, pix);
+        const fz_matrix m = fz_concat(fz_translate(float(-r.x()), float(-r.y())), fz_scale(float(scale), float(scale)));
+        fz_run_display_list(ctx, list, dev, m, fz_rect_from_irect(ib), nullptr);
+        fz_close_device(ctx, dev);
+    }
+    fz_always(ctx)
+    {
+        fz_set_graphics_min_line_width(ctx, thinnest);
+        fz_drop_device(ctx, dev);
+        fz_drop_pixmap(ctx, pix);
+    }
+    fz_catch(ctx)
+        ok = false;
+    return ok;
+}
+
+// Grey level of the paper: the commonest level on the page.
+static int paperLevel(const std::array<qint64, 256> &hist)
+{
+    return int(std::max_element(hist.begin(), hist.end()) - hist.begin());
+}
+
+// Grey level of the ink: the darkest 0.2% of the page.
+static int inkLevel(const std::array<qint64, 256> &hist)
+{
+    qint64 total = 0, sum = 0;
+    for (qint64 n : hist)
+        total += n;
+    for (int i = 0; i < 256; ++i) {
+        sum += hist[size_t(i)];
+        if (sum * 500 >= total)
+            return i;
+    }
+    return 255;
+}
+
+struct ScanLook {
+    double sharpness = 1;  // 0 (smeared) to 1: the steepest steps between neighbouring pixels against the contrast of
+                           // ink and paper. Printed lettering in a clean scan is above 0.6.
+    double speckle = 0;    // share of the ink that is single stray dots
+};
+
+static ScanLook lookAtScan(fz_context *ctx, fz_display_list *list, const QRectF &page, const PageProbe &probe)
+{
+    ScanLook look;
+    const int paper = paperLevel(probe.hist), contrast = paper - inkLevel(probe.hist);
+    if (contrast < 8)
+        return look;
+    std::vector<uint8_t> buf;
+    int w = 0, h = 0;
+    const double dpi = qMin(150.0, 72.0 * std::sqrt(4.0e7 / qMax(1.0, page.width() * page.height())));
+    if (!drawArea(ctx, list, page, dpi, 1.0f, &buf, &w, &h))
+        return look;
+    std::array<qint64, 256> steps {};
+    for (int y = 0; y < h; ++y)
+        for (int x = 2; x < w; ++x) {
+            const uint8_t *q = buf.data() + size_t(y) * w + x;
+            ++steps[size_t(std::abs(int(q[0]) - int(q[-2])))];
+        }
+    qint64 sum = 0;
+    for (int i = 255; i >= 0; --i) {
+        sum += steps[size_t(i)];
+        if (sum * 3000 >= qint64(w) * h) {
+            look.sharpness = double(i) / contrast;
+            break;
+        }
+    }
+    const int mid = paper - contrast / 2;
+    qint64 ink = 0, stray = 0;
+    for (int y = 1; y + 1 < h; ++y)
+        for (int x = 1; x + 1 < w; ++x) {
+            const uint8_t *q = buf.data() + size_t(y) * w + x;
+            if (*q >= mid)
+                continue;
+            ++ink;
+            int near = 0;
+            for (int dy = -1; dy <= 1; ++dy)
+                for (int dx = -1; dx <= 1; ++dx)
+                    near += (dx || dy) && q[dy * w + dx] < mid ? 1 : 0;
+            stray += near <= 1 ? 1 : 0;
+        }
+    if (ink > 500)
+        look.speckle = double(stray) / ink;
+    return look;
+}
+
+struct Reading {
+    int letters = 0;
+    double conf = 0;
+};
+
+// Average confidence of the last Recognize() call, over every letter and digit.
+static Reading lastReading(tesseract::TessBaseAPI *api)
+{
+    Reading r;
+    std::unique_ptr<tesseract::ResultIterator> it(api->GetIterator());
+    if (!it)
+        return r;
+    do {
+        std::unique_ptr<char[]> t(it->GetUTF8Text(tesseract::RIL_WORD));
+        if (!t)
+            continue;
+        const int an = alnumCount(QString::fromUtf8(t.get()));
+        r.letters += an;
+        r.conf += an * double(it->Confidence(tesseract::RIL_WORD));
+    } while (it->Next(tesseract::RIL_WORD));
+    if (r.letters)
+        r.conf /= r.letters;
+    return r;
+}
+
+// Read one line of the page on its own. turn: degrees the picture is turned clockwise before reading.
+static Reading readLine(TessSession &s, fz_context *ctx, fz_display_list *list, const QRectF &line, int turn,
+                        const OcrOptions &o)
+{
+    const int dpi = modeDpi(o);
+    const double pad = 0.33 * qMin(line.width(), line.height()) + 1;
+    std::vector<uint8_t> buf;
+    int w = 0, h = 0;
+    if (!drawArea(ctx, list, line.adjusted(-pad, -pad, pad, pad), dpi, o.mode == OcrOptions::Drawing ? 2.0f : 1.0f,
+                  &buf, &w, &h))
+        return {};
+    if (o.mode == OcrOptions::Drawing && o.removeLines)
+        removeLongLines(buf, w, h, qRound(dpi * 0.30));
+    if (turn == 180) {
+        std::reverse(buf.begin(), buf.end());
+    } else if (turn) {
+        int rw = 0, rh = 0;
+        buf = rotateBuffer(buf, w, h, turn, &rw, &rh);
+        w = rw;
+        h = rh;
+    }
+    s.api->SetPageSegMode(tesseract::PSM_SINGLE_LINE);
+    s.api->SetImage(buf.data(), w, h, 1, w);
+    s.api->SetSourceResolution(dpi);
+    if (s.api->Recognize(nullptr) != 0)
+        return {};
+    return lastReading(s.api);
+}
+
+// Tilt of the page in degrees (clockwise positive): the angle at which the ink falls into the sharpest rows.
+static double pageTilt(fz_context *ctx, fz_display_list *list, const QRectF &page)
+{
+    const double dpi = qMin(100.0, 1600 * 72.0 / qMax(1.0, qMax(page.width(), page.height())));
+    std::vector<uint8_t> buf;
+    int w = 0, h = 0;
+    if (!drawArea(ctx, list, page, dpi, 1.0f, &buf, &w, &h))
+        return 0;
+    std::vector<std::pair<float, float>> ink;
+    for (int y = 0; y < h; ++y)
+        for (int x = 0; x < w; ++x)
+            if (buf[size_t(y) * w + x] < 170)
+                ink.push_back({ float(x), float(y) });
+    if (ink.size() < 200)
+        return 0;
+    const size_t stepBy = qMax(size_t(1), ink.size() / 60000);
+    double best = 0, bestScore = -1, zero = 0;
+    std::vector<int> rows(size_t(w + 2 * h + 2));
+    for (int k = -32; k <= 32; ++k) {
+        const double deg = k * 0.25;
+        const double t = std::tan(qDegreesToRadians(deg));
+        std::fill(rows.begin(), rows.end(), 0);
+        for (size_t i = 0; i < ink.size(); i += stepBy) {
+            const int r = int(ink[i].second - t * ink[i].first + 0.5 * w + 0.5 * h);
+            if (r >= 0 && r < int(rows.size()))
+                ++rows[size_t(r)];
+        }
+        double score = 0;
+        for (size_t i = 1; i < rows.size(); ++i) {
+            const double d = rows[i] - rows[i - 1];
+            score += d * d;
+        }
+        if (k == 0)
+            zero = score;
+        if (score > bestScore) {
+            bestScore = score;
+            best = deg;
+        }
+    }
+    return bestScore > 1.3 * zero ? best : 0;
+}
+
+// Why a page reads badly. Only called for pages that do.
+static void explainPage(TessSession &s, fz_context *ctx, fz_display_list *list, const QRectF &page, const OcrOptions &o,
+                        const PageProbe &probe, OcrPageResult *res)
+{
+    // Dark background, light print or a smeared scan: compare the ink with the paper.
+    const int paper = paperLevel(probe.hist);
+    const int inkAt = inkLevel(probe.hist);
+    const ScanLook look = lookAtScan(ctx, list, page, probe);
+    const bool blurred = look.sharpness < 0.45;
+#ifdef ERA_OCR_DEBUG_BUILD
+    qWarning("page look: sharpness %.2f speckle %.2f paper %d ink %d", look.sharpness, look.speckle, paper, inkAt);
+#endif
+    if (paper < 170)
+        res->reasons << QStringLiteral("Dark background; scan it as black lettering on white");
+    else if (inkAt > 150 && !blurred && paper - inkAt >= 8)
+        res->reasons << QStringLiteral("Very light print; scan it again darker or with more contrast");
+
+    if (look.speckle > 0.08)
+        res->reasons << QStringLiteral("Speckled scan (stray dots); clean the glass or scan with noise removal");
+
+    // Turned pages: the longest lines are read both ways round.
+    QVector<SeenLine> lines = probe.lines;
+    std::sort(lines.begin(), lines.end(), [](const SeenLine &a, const SeenLine &b) {
+        return qMax(a.box.width(), a.box.height()) > qMax(b.box.width(), b.box.height());
+    });
+    double score[4] = { 0, 0, 0, 0 };   // letters read well with the page turned by 0, 90, 180, 270 degrees
+    double confs[4] = { 0, 0, 0, 0 };
+    int good[4] = { 0, 0, 0, 0 };
+    int taken = 0;
+    for (const SeenLine &l : std::as_const(lines)) {
+        if (taken++ >= 8)
+            break;
+        for (int turn : l.vertical ? std::array<int, 2>{ 90, 270 } : std::array<int, 2>{ 0, 180 }) {
+            const Reading r = readLine(s, ctx, list, l.box, turn, o);
+            if (r.letters >= 3) {
+                confs[turn / 90] = qMax(confs[turn / 90], r.conf);
+                if (r.conf >= 70) {
+                    score[turn / 90] += r.letters * r.conf;
+                    ++good[turn / 90];
+                }
+            }
+        }
+    }
+    const int best = int(std::max_element(score, score + 4) - score);
+    // One lucky line proves nothing: most of the lines must read well the other way round.
+    const bool sure = good[best] * 2 > qMin(8, int(lines.size()));
+    if (sure && best == 2 && score[2] > 2 * score[0])
+        res->reasons << QStringLiteral("The page is upside down; rotate it, save, and run OCR again");
+    else if (sure && (best == 1 || best == 3) && score[best] > 4 * qMax(score[0], score[2]) && confs[0] < 70
+             && !(best == 1 && o.mode == OcrOptions::Drawing && o.rotatedText))
+        res->reasons << QStringLiteral("The page is lying on its side; rotate it, save, and run OCR again");
+
+    // Tilt and resolution matter only where there is lettering.
+    if (lines.isEmpty() && !blurred)
+        return;
+    const double tilt = paper < 170 ? 0 : pageTilt(ctx, list, page);
+    if (std::abs(tilt) >= 1.0 && std::abs(tilt) < 8.0)
+        res->reasons << QStringLiteral("The page is tilted by about %1 degrees; scan it straight")
+                            .arg(std::abs(tilt), 0, 'f', 1);
+
+    if (res->scanDpi > 0 && !lines.isEmpty()) {
+        QVector<double> hs;
+        for (const SeenLine &l : std::as_const(lines))
+            hs << qMin(l.box.width(), l.box.height()) / 72.0 * res->scanDpi;
+        std::sort(hs.begin(), hs.end());
+        const double tall = hs.isEmpty() ? 0 : hs[hs.size() / 2];
+        if (res->scanDpi < 180)
+            res->reasons << QStringLiteral("Low scan resolution (%1 dpi); scan at 300 dpi or more").arg(res->scanDpi);
+        else if (tall > 0 && tall < 15 && !blurred)
+            res->reasons << QStringLiteral("Lettering too small for the scan (about %1 pixels high at %2 dpi); scan at a higher resolution")
+                                .arg(qRound(tall)).arg(res->scanDpi);
+    }
+    if (blurred && res->scanDpi >= 150)
+        res->reasons << QStringLiteral("Blurred scan; scan it again in focus");
+}
+
+// Rate a page from what was read. letters / confidence cover the words kept; trusted counts letters that need no
+// rating (real text, pen strokes).
+static void ratePage(OcrPageResult *res, const PageProbe &probe, qint64 letters, double confSum, qint64 trusted,
+                     qint64 unreadLetters, bool sample)
+{
+    res->confidence = letters + trusted > 0 ? qRound((confSum + 99.0 * trusted) / double(letters + trusted)) : -1;
+    if (letters + trusted == 0) {
+        qint64 total = 0, ink = 0;
+        const int paper = paperLevel(probe.hist);
+        for (int i = 0; i < 256; ++i) {
+            total += probe.hist[size_t(i)];
+            if (i < paper - 24)
+                ink += probe.hist[size_t(i)];
+        }
+        if (!probe.tileFailed && probe.lines.isEmpty() && ink <= total / 5000) {
+            res->status = OcrPageResult::Blank;
+            return;
+        }
+        res->status = OcrPageResult::Poor;
+        return;
+    }
+    const double lost = double(unreadLetters) / double(letters + trusted + unreadLetters);
+    if (res->confidence < (sample ? kSamplePoorConfidence : kPoorConfidence) || lost > 0.5)
+        res->status = OcrPageResult::Poor;
+    else if (res->confidence < (sample ? kSampleCheckConfidence : kCheckConfidence) || lost > 0.15 || probe.tileFailed)
+        res->status = OcrPageResult::Check;
+    else if (letters >= 40 && confSum / letters < (sample ? kSamplePoorConfidence : kPoorConfidence))
+        res->status = OcrPageResult::Check; // plenty of real text, but the lettering drawn around it reads badly
+    else
+        res->status = OcrPageResult::Good;
+}
+
+static void describePage(OcrPageResult *res, const PageProbe &probe, bool sample)
+{
+    if (probe.tileFailed)
+        res->reasons.prepend(QStringLiteral("Part of the page could not be drawn; the file may be damaged"));
+    if (!res->needsAttention() || !res->reasons.isEmpty())
+        return;
+    if (res->confidence < 0 && probe.lines.isEmpty()) {
+        res->status = OcrPageResult::Check;
+        res->reasons << QStringLiteral("No lettering found; the page may hold only a picture, or be too blurred to read");
+    } else if (res->confidence < 0)
+        res->reasons << QStringLiteral("No text could be read; the page may be handwritten");
+    else if (res->confidence < (sample ? kSampleCheckConfidence : kCheckConfidence))
+        res->reasons << QStringLiteral("Unclear lettering (blurred, broken, handwritten or an unusual font)");
+    else
+        res->reasons << QStringLiteral("Some lettering could not be read");
+}
+
+static bool sameSpot(const QRectF &line, const QRectF &word)
+{
+    const QRectF in = line.intersected(word);
+    return !in.isEmpty()
+           && in.width() * in.height() > 0.3 * qMin(line.width() * line.height(), word.width() * word.height());
+}
+
 static QVector<OcrWord> recognizeWithSession(TessSession &s, fz_context *ctx, fz_document *doc, int pageNo,
                                              const OcrOptions &o, const std::atomic<bool> *cancel, QString *error,
-                                             const std::function<void(int)> &pct)
+                                             const std::function<void(int)> &pct, OcrPageResult *info = nullptr)
 {
+    PageProbe probe;
     QVector<OcrWord> result;
     QString existingText;
     QVector<QPolygonF> existingQuads;
@@ -1763,8 +2172,13 @@ static QVector<OcrWord> recognizeWithSession(TessSession &s, fz_context *ctx, fz
             }
             fz_catch(ctx)
                 rok = false;
-            if (!rok)
+            if (!rok) {
+                probe.tileFailed = true;
                 continue;
+            }
+            if (info)
+                for (uint8_t g : buf)
+                    ++probe.hist[g];
             // Instrument bubbles are found before line removal, which would cut their rings where leader lines join.
             QVector<QRect> bubbles;
             if (drawing)
@@ -1841,6 +2255,22 @@ static QVector<OcrWord> recognizeWithSession(TessSession &s, fz_context *ctx, fz
                 } while (it->Next(tesseract::RIL_WORD));
             };
 
+            // Note a line that looks like lettering, and how well it read. Lines on the tile's overlap belong to
+            // the neighbouring tile.
+            auto noteLine = [&](const QRect &tileRect, bool vertical) {
+                const QPointF c(tileRect.center().x() + x0, tileRect.center().y() + y0);
+                if (!info || c.x() < cx0 || c.x() >= cx1 || c.y() < cy0 || c.y() >= cy1)
+                    return;
+                const Reading r = lastReading(s.api);
+                SeenLine l;
+                l.box = QRectF((tileRect.x() + x0) / scale + qb.x(), (tileRect.y() + y0) / scale + qb.y(),
+                               tileRect.width() / scale, tileRect.height() / scale);
+                l.vertical = vertical;
+                l.letters = r.letters;
+                l.conf = r.conf;
+                probe.lines << l;
+            };
+
             if (drawing) {
                 // Engineering drawings: find text lines from glyph-sized connected components,
                 // then read each line on its own (much better than page layout analysis on P&IDs).
@@ -1880,8 +2310,10 @@ static QVector<OcrWord> recognizeWithSession(TessSession &s, fz_context *ctx, fz
                     const int pad = qMax(4, r.height() / 3);
                     const QRect rr = r.adjusted(-pad, -pad, pad, pad).intersected(QRect(0, 0, tw, th));
                     s.api->SetRectangle(rr.x(), rr.y(), rr.width(), rr.height());
-                    if (s.api->Recognize(nullptr) == 0)
+                    if (s.api->Recognize(nullptr) == 0) {
                         collect(0, true);
+                        noteLine(r, false);
+                    }
                     if (pct && (++done % 32) == 0)
                         pct(int(100.0 * (step + double(done) / qMax(1, jobs)) / (nx * ny)));
                 }
@@ -1894,8 +2326,10 @@ static QVector<OcrWord> recognizeWithSession(TessSession &s, fz_context *ctx, fz
                         const int pad = qMax(4, r.height() / 3);
                         const QRect rr = r.adjusted(-pad, -pad, pad, pad).intersected(QRect(0, 0, rw, rh));
                         s.api->SetRectangle(rr.x(), rr.y(), rr.width(), rr.height());
-                        if (s.api->Recognize(nullptr) == 0)
+                        if (s.api->Recognize(nullptr) == 0) {
                             collect(90, true);
+                            noteLine(QRect(r.y(), th - (r.x() + r.width()), r.height(), r.width()), true);
+                        }
                         if (pct && (++done % 32) == 0)
                             pct(int(100.0 * (step + double(done) / qMax(1, jobs)) / (nx * ny)));
                     }
@@ -2162,6 +2596,27 @@ static QVector<OcrWord> recognizeWithSession(TessSession &s, fz_context *ctx, fz
                 s.api->SetSourceResolution(dpi);
                 if (s.api->Recognize(nullptr) == 0)
                     collect(0, false);
+                if (info) {
+                    // Lines the page layout step passed over are tried on their own, for the page report only.
+                    QVector<QRect> lines;
+                    findTextLines(buf, tw, th, dpi, &lines);
+                    s.api->SetPageSegMode(tesseract::PSM_SINGLE_LINE);
+                    int tried = 0;
+                    for (const QRect &r : std::as_const(lines)) {
+                        const QRectF pr((r.x() + x0) / scale + qb.x(), (r.y() + y0) / scale + qb.y(), r.width() / scale,
+                                        r.height() / scale);
+                        const bool read = std::any_of(cands.begin(), cands.end(),
+                                                      [&](const Candidate &c) { return sameSpot(pr, c.box); });
+                        if (read || tried >= 60 || (cancel && cancel->load()))
+                            continue;
+                        ++tried;
+                        const int pad = qMax(4, r.height() / 3);
+                        const QRect rr = r.adjusted(-pad, -pad, pad, pad).intersected(QRect(0, 0, tw, th));
+                        s.api->SetRectangle(rr.x(), rr.y(), rr.width(), rr.height());
+                        if (s.api->Recognize(nullptr) == 0)
+                            noteLine(r, false);
+                    }
+                }
                 ++step;
                 if (pct)
                     pct(int(100.0 * step / (nx * ny)));
@@ -2287,8 +2742,56 @@ static QVector<OcrWord> recognizeWithSession(TessSession &s, fz_context *ctx, fz
         if (!(cancel && cancel->load()))
             rereadLineNumbers(s, ctx, list, result, cancel);
     }
-    fz_drop_display_list(ctx, list);
     cleanCodes(result);
+    if (info && !(cancel && cancel->load())) {
+        qint64 letters = 0, trusted = 0, unreadLetters = 0;
+        double confSum = 0, shortSum = 0;
+        qint64 shortLetters = 0;
+        QVector<QRectF> read;
+        for (const OcrWord &w : std::as_const(result)) {
+            const int an = alnumCount(w.text);
+            if (an >= 3) { // stray dots and symbols read as a letter or two do not count against the page
+                letters += an;
+                confSum += an * double(w.confidence);
+            } else {
+                shortLetters += an;
+                shortSum += an * double(w.confidence);
+            }
+            const QRectF b = w.quad.boundingRect();
+            read << b;
+            if (w.confidence < kWeakWord && an >= 2)
+                info->areas << w.quad;
+        }
+        if (!letters) {
+            letters = shortLetters;
+            confSum = shortSum;
+        }
+        for (const QChar c : std::as_const(existingText))
+            trusted += c.isLetterOrNumber() ? 1 : 0;
+        for (const StrokeWord &w : std::as_const(strokeWords))
+            trusted += alnumCount(w.text);
+        for (const SeenLine &l : std::as_const(probe.lines)) {
+            // Symbols also form "lines", but they give one or two letters at most, or none.
+            if (strokeDrawing || l.letters < 3 || qMax(l.box.width(), l.box.height()) < 1.8 * qMin(l.box.width(), l.box.height()))
+                continue;
+            const bool known = std::any_of(read.begin(), read.end(), [&](const QRectF &b) { return sameSpot(l.box, b); })
+                               || std::any_of(existingQuads.begin(), existingQuads.end(), [&](const QPolygonF &q) {
+                                      return l.box.contains(q.boundingRect().center());
+                                  });
+            if (known)
+                continue;
+            ++info->unread;
+            unreadLetters += l.letters;
+            info->areas << QPolygonF({ l.box.topLeft(), l.box.topRight(), l.box.bottomRight(), l.box.bottomLeft() });
+        }
+        info->words = int(result.size() + strokeWords.size());
+        info->scanDpi = scanResolution(ctx, list, bounds);
+        ratePage(info, probe, letters, confSum, trusted, unreadLetters, false);
+        if (info->needsAttention())
+            explainPage(s, ctx, list, qb, o, probe, info);
+        describePage(info, probe, false);
+    }
+    fz_drop_display_list(ctx, list);
     for (const StrokeWord &w : std::as_const(strokeWords)) {
         OcrWord x;
         x.text = w.text;
@@ -2685,6 +3188,195 @@ static QVector<StrokeWord> strokeWordsOf(fz_context *ctx, fz_document *doc, int 
     return w;
 }
 
+// The page as OCR would see it, with only a sample of its lines read.
+static OcrPageResult checkPage(TessSession &s, fz_context *ctx, fz_document *doc, int pageNo, const OcrOptions &o,
+                               const std::atomic<bool> *cancel)
+{
+    OcrPageResult res;
+    res.page = pageNo;
+    QString existing;
+    QVector<QPolygonF> existingQuads;
+    fz_page *page = nullptr;
+    fz_display_list *list = nullptr;
+    fz_rect bounds = fz_empty_rect;
+    fz_var(page);
+    fz_var(list);
+    fz_var(bounds);
+    fz_try(ctx)
+    {
+        page = fz_load_page(ctx, doc, pageNo);
+        bounds = fz_bound_page(ctx, page);
+        extractPageContentText(ctx, page, &existing, &existingQuads, nullptr);
+        list = fz_new_display_list_from_page_contents(ctx, page);
+    }
+    fz_always(ctx)
+        fz_drop_page(ctx, page);
+    fz_catch(ctx)
+    {
+        res.status = OcrPageResult::Poor;
+        res.reasons << QStringLiteral("The page could not be opened: %1").arg(lastError(ctx));
+        return res;
+    }
+    const QRectF qb(bounds.x0, bounds.y0, bounds.x1 - bounds.x0, bounds.y1 - bounds.y0);
+    const bool drawing = o.mode == OcrOptions::Drawing;
+    const QVector<StrokeWord> strokes = readStrokeText(ctx, list, isInstrumentCode);
+    res.scanDpi = scanResolution(ctx, list, bounds);
+
+    // The whole page at 200 dpi (less for very large sheets) shows where the lettering is.
+    PageProbe probe;
+    const double dpi = qMin(200.0, 72.0 * std::sqrt(9.0e7 / qMax(1.0, qb.width() * qb.height())));
+    std::vector<uint8_t> buf;
+    int w = 0, h = 0;
+    QVector<SeenLine> lines;
+    if (!drawArea(ctx, list, qb, dpi, drawing ? 1.2f : 1.0f, &buf, &w, &h)) {
+        probe.tileFailed = true;
+    } else {
+        for (uint8_t g : buf)
+            ++probe.hist[g];
+        const double k = dpi / 72.0;
+        for (const StrokeWord &sw : strokes) {
+            for (const QPolygonF &q : sw.rowQuads.isEmpty() ? QVector<QPolygonF>{ sw.quad } : sw.rowQuads) {
+                QPolygonF d;
+                for (const QPointF &p : q)
+                    d << QPointF((p.x() - qb.x()) * k, (p.y() - qb.y()) * k);
+                whiteOut(buf, w, h, d, 0.16 * sw.height * k);
+            }
+        }
+        // Light print is darkened to find its lines; Tesseract adapts to it by itself.
+        const int paper = paperLevel(probe.hist), inkAt = inkLevel(probe.hist);
+        if (paper >= 170 && inkAt > 110 && paper - inkAt >= 8)
+            for (uint8_t &g : buf)
+                g = uint8_t(qBound(0, (int(g) - inkAt) * 255 / (paper - inkAt), 255));
+        if (drawing && o.removeLines)
+            removeLongLines(buf, w, h, qRound(dpi * 0.30));
+        auto add = [&](const QRect &r, bool vertical) {
+            SeenLine l;
+            l.box = QRectF(r.x() / k + qb.x(), r.y() / k + qb.y(), r.width() / k, r.height() / k);
+            l.vertical = vertical;
+            if (qMax(l.box.width(), l.box.height()) < 1.8 * qMin(l.box.width(), l.box.height()))
+                return;
+            for (const QPolygonF &q : std::as_const(existingQuads))
+                if (l.box.contains(q.boundingRect().center()))
+                    return;
+            lines << l;
+        };
+        QVector<QRect> hl, vl;
+        findTextLines(buf, w, h, qRound(dpi), &hl);
+        for (const QRect &r : std::as_const(hl))
+            add(r, false);
+        {
+            int rw = 0, rh = 0;
+            const std::vector<uint8_t> rb = rotateBuffer(buf, w, h, 90, &rw, &rh);
+            findTextLines(rb, rw, rh, qRound(dpi), &vl);
+            for (const QRect &r : std::as_const(vl))
+                add(QRect(r.y(), h - (r.x() + r.width()), r.height(), r.width()), true);
+        }
+    }
+
+    // Read up to 30 of them, spread over the page.
+    std::sort(lines.begin(), lines.end(), [](const SeenLine &a, const SeenLine &b) {
+        return a.box.y() != b.box.y() ? a.box.y() < b.box.y() : a.box.x() < b.box.x();
+    });
+    qint64 letters = 0, trusted = 0;
+    double confSum = 0;
+    const int sample = qMin(30, int(lines.size()));
+    for (int i = 0; i < sample && !(cancel && cancel->load()); ++i) {
+        SeenLine l = lines[int(qint64(i) * lines.size() / sample)];
+        Reading r = readLine(s, ctx, list, l.box, l.vertical ? 90 : 0, o);
+        // Upright tags also form short vertical "lines", so a vertical one counts only when it is real lettering:
+        // it reads well upwards, or downwards. Documents are read both ways, drawings only upwards.
+        if (l.vertical && r.conf < 70) {
+            const Reading down = readLine(s, ctx, list, l.box, 270, o);
+            if (down.conf < 70 || down.letters < 3)
+                continue;
+            if (!drawing)
+                r = down;
+        }
+        l.letters = r.letters;
+        l.conf = r.conf;
+        probe.lines << l;
+        if (r.letters < 3 || strokes.size() >= 40)
+            continue;
+        ++res.words;
+        letters += r.letters;
+        confSum += r.letters * r.conf;
+        if (r.conf < kWeakWord)
+            res.areas << QPolygonF({ l.box.topLeft(), l.box.topRight(), l.box.bottomRight(), l.box.bottomLeft() });
+    }
+    for (const QChar c : std::as_const(existing))
+        trusted += c.isLetterOrNumber() ? 1 : 0;
+    for (const StrokeWord &sw : strokes)
+        trusted += alnumCount(sw.text);
+    if (!(cancel && cancel->load())) {
+        ratePage(&res, probe, letters, confSum, trusted, 0, true);
+        if (res.needsAttention())
+            explainPage(s, ctx, list, qb, o, probe, &res);
+        describePage(&res, probe, true);
+    }
+    fz_drop_display_list(ctx, list);
+    return res;
+}
+
+OcrReport OcrEngine::checkFile(const QString &input, const OcrOptions &oIn, const std::atomic<bool> *cancel,
+                               const Progress &progress)
+{
+    OcrReport rep;
+    rep.checkOnly = true;
+    OcrOptions o = oIn;
+    if (o.tessdata.isEmpty())
+        o.tessdata = defaultTessdata();
+    std::lock_guard<std::mutex> lock(g_ocrMutex);
+    fz_context *ctx = tctx();
+    fz_document *doc = nullptr;
+    const QByteArray path = fzPath(input);
+    int n = 0;
+    fz_var(doc);
+    fz_try(ctx)
+    {
+        doc = fz_open_document(ctx, path.constData());
+        n = fz_count_pages(ctx, doc);
+    }
+    fz_catch(ctx)
+    {
+        rep.error = lastError(ctx);
+        fz_drop_document(ctx, doc);
+        return rep;
+    }
+    QVector<int> pages = o.pages;
+    if (pages.isEmpty())
+        for (int i = 0; i < n; ++i)
+            pages << i;
+    rep.pagesTotal = pages.size();
+    {
+        TessSession session(ctx, o);
+        if (!session.ok()) {
+            rep.error = session.error;
+        } else {
+            for (int idx = 0; idx < pages.size(); ++idx) {
+                const int p = pages[idx];
+                if (p < 0 || p >= n)
+                    continue;
+                if (progress)
+                    progress(idx, pages.size(), 0, QStringLiteral("Page %1").arg(p + 1));
+                // Hidden text of an earlier OCR is not trusted (in memory only; the file is not touched).
+                if (pdf_document *pdf = pdf_specifics(ctx, doc))
+                    stripHiddenText(ctx, pdf, p);
+                const OcrPageResult r = checkPage(session, ctx, doc, p, o, cancel);
+                if (cancel && cancel->load()) {
+                    rep.cancelled = true;
+                    break;
+                }
+                rep.pages << r;
+                ++rep.pagesDone;
+            }
+        }
+    }
+    fz_drop_document(ctx, doc);
+    if (progress)
+        progress(pages.size(), pages.size(), 100, QString());
+    return rep;
+}
+
 OcrReport OcrEngine::ocrFile(const QString &input, const QString &output, const OcrOptions &oIn,
                              const std::atomic<bool> *cancel, const Progress &progress)
 {
@@ -2731,6 +3423,12 @@ OcrReport OcrEngine::ocrFile(const QString &input, const QString &output, const 
         for (int i = 0; i < n; ++i)
             pages << i;
     rep.pagesTotal = pages.size();
+    auto noteSkipped = [&rep](int p) {
+        OcrPageResult r;
+        r.page = p;
+        r.status = OcrPageResult::Skipped;
+        rep.pages << r;
+    };
 
     pdf_obj *font = nullptr;
     bool unicodeFont = true;
@@ -2766,6 +3464,7 @@ OcrReport OcrEngine::ocrFile(const QString &input, const QString &output, const 
                 }
                 if (read) {
                     ++rep.pagesSkipped;
+                    noteSkipped(p);
                     continue;
                 }
             } else if (o.skipPagesWithText) {
@@ -2791,6 +3490,7 @@ OcrReport OcrEngine::ocrFile(const QString &input, const QString &output, const 
                         drawn += alnumCount(w.text);
                 if (count >= 20 && drawn < 2 * count) {
                     ++rep.pagesSkipped;
+                    noteSkipped(p);
                     continue;
                 }
             }
@@ -2804,15 +3504,22 @@ OcrReport OcrEngine::ocrFile(const QString &input, const QString &output, const 
                 }
             }
             QString err;
+            OcrPageResult info;
+            info.page = p;
             const QVector<OcrWord> words = recognizeWithSession(*session, ctx, doc, p, o, cancel, &err,
                                                                 [&](int pc) {
                                                                     if (progress)
                                                                         progress(idx, pages.size(), pc, QString());
-                                                                });
+                                                                }, &info);
             if (cancel && cancel->load()) {
                 rep.cancelled = true;
                 break;
             }
+            if (!err.isEmpty()) {
+                info.status = OcrPageResult::Poor;
+                info.reasons = QStringList(QStringLiteral("The page could not be opened: %1").arg(err));
+            }
+            rep.pages << info;
             if (!words.isEmpty()) {
                 if (!font)
                     font = createGlyphlessFont(ctx, pdf, o.tessdata);

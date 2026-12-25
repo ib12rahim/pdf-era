@@ -37,6 +37,7 @@ class SearchPane;
 class PropertiesPane;
 class FormatControls;
 class CommentsPane;
+class OcrReportDialog;
 
 class MainWindow : public QMainWindow {
     Q_OBJECT
@@ -68,6 +69,7 @@ private slots:
     void onViewChanged();
     void onOcr();
     void onBatchOcr();
+    void onOcrReport();
     void onSearchHit(const era::SearchHit &hit, const era::SearchOptions &opts);
     void toggleTheme();
     void showAbout();
@@ -87,7 +89,11 @@ private:
     void updateActions();
     void addRecent(const QString &path);
     QStringList recentFiles() const;
+    void askOcr(const QVector<int> &pages);   // the OCR dialog; pages: start with these
     void startOcrJob(const QString &input, const OcrOptions &o, bool newFile, int reopenPage);
+    void startOcrCheck(const QString &input, const OcrOptions &o);
+    void beginOcrProgress(const QString &label, int range);
+    void showOcrReport(const OcrReport &r, const QString &file);
     void applyTheme(bool dark);
     bool confirmClose(int tabIndex);   // asks to save unsaved comments; false = cancel
     void updateTabTitle(DocTab *t);
@@ -178,7 +184,7 @@ private:
     QAction *aHand, *aSelect, *aSnapshot, *aMarquee, *aLoupe;
     QAction *aZoomIn, *aZoomOut, *aFitPage, *aFitWidth, *aActual, *aRotL, *aRotR;
     QAction *aSingle, *aContinuous, *aFacing, *aContFacing;
-    QAction *aFind, *aSearch, *aFolderSearch, *aOcr, *aBatchOcr;
+    QAction *aFind, *aSearch, *aFolderSearch, *aOcr, *aBatchOcr, *aOcrReport;
     QAction *aFirst, *aPrev, *aNext, *aLast, *aGoTo;
     QAction *aPaneBookmarks, *aPanePages, *aPaneLayers, *aPaneAttach, *aPaneSearch;
     QAction *aTheme, *aFullScreen, *aAbout, *aOpenWith, *aShortcuts, *aCopy, *aSelectAll;
@@ -192,6 +198,7 @@ private:
     bool m_ocrNewFile = true;
     bool m_ocrBatch = false;
     int m_ocrReopenPage = 0;
+    OcrReportDialog *m_ocrReport = nullptr;
 };
 
 } // namespace era

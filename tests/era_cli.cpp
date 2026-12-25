@@ -700,7 +700,16 @@ int main(int argc, char **argv)
         fz_drop_document(ctx, doc);
         return 0;
     }
-    if (cmd == QLatin1String("ocr") && a.size() >= 4) {
+    // One line per page: page, result, confidence, words, unread lines, scan dpi, reasons.
+    auto printPages = [&](const OcrReport &r) {
+        static const char *names[] = { "good", "check", "poor", "blank", "skipped" };
+        for (const OcrPageResult &p : r.pages)
+            out << "PAGE " << p.page + 1 << " " << names[p.status] << " confidence " << p.confidence << " words " << p.words
+                << " unread " << p.unread << " dpi " << p.scanDpi << " areas " << p.areas.size() << " | "
+                << p.reasons.join(QStringLiteral("; ")) << "\n";
+    };
+    // ocr-check <in> -: which pages would OCR fail on (nothing is written)
+    if ((cmd == QLatin1String("ocr") || cmd == QLatin1String("ocr-check")) && a.size() >= 4) {
         OcrOptions o;
         for (int i = 4; i < a.size(); ++i) {
             if (a[i] == QLatin1String("--lang") && i + 1 < a.size())
@@ -720,12 +729,19 @@ int main(int argc, char **argv)
                 o.dpi = a[++i].toInt();
         }
         std::atomic<bool> cancel { false };
+        if (cmd == QLatin1String("ocr-check")) {
+            const OcrReport r = OcrEngine::checkFile(a[2], o, &cancel, {});
+            printPages(r);
+            out << "pages_done " << r.pagesDone << "\nerror " << r.error << "\nelapsed_ms " << t.elapsed() << "\n";
+            return r.error.isEmpty() ? 0 : 1;
+        }
         OcrReport r = OcrEngine::ocrFile(a[2], a[3], o, &cancel, [&](int i, int n, int pc, const QString &msg) {
             if (!msg.isEmpty() || pc == 100) {
                 out << "progress " << i << "/" << n << " " << pc << "% " << msg << "\n";
                 out.flush();
             }
         });
+        printPages(r);
         out << "pages_done " << r.pagesDone << "\npages_skipped " << r.pagesSkipped << "\nwords " << r.wordsWritten << "\nhidden_removed " << r.hiddenRemoved
             << "\nerror " << r.error << "\noutput " << r.output << "\nelapsed_ms " << t.elapsed() << "\n";
         return r.error.isEmpty() ? 0 : 1;

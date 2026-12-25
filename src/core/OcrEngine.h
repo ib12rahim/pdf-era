@@ -37,7 +37,30 @@ struct OcrWord {
     QVector<QPolygonF> rowQuads; // page space, ul, ur, lr, ll, one per row
 };
 
+// How well one page was read, or is expected to be read (OcrEngine::checkFile).
+struct OcrPageResult {
+    enum Status {
+        Good,     // read well
+        Check,    // read, but parts are doubtful or missing
+        Poor,     // mostly unreadable, or nothing could be read
+        Blank,    // nothing on the page
+        Skipped   // not read: it already has text
+    };
+    int page = 0;                // 0-based
+    Status status = Good;
+    int confidence = -1;         // 0-100, average over the letters read; -1 = nothing to rate
+    int words = 0;               // words read (check: words in the sample)
+    int unread = 0;              // lines that look like lettering but could not be read
+    int scanDpi = 0;             // resolution of the scanned picture; 0 = not a scan
+    QStringList reasons;         // plain English: what is wrong and what to do
+    QVector<QPolygonF> areas;    // page space: unread or doubtful places
+    QString file;                // set for a batch run
+    bool needsAttention() const { return status == Check || status == Poor; }
+};
+
 struct OcrReport {
+    QVector<OcrPageResult> pages;   // one per page asked for, in page order
+    bool checkOnly = false;         // from checkFile: nothing was written
     int pagesTotal = 0;
     int pagesDone = 0;
     int pagesSkipped = 0;
@@ -67,6 +90,10 @@ public:
     // OCR a file and save the result to output (may equal input; written via a temporary file).
     static OcrReport ocrFile(const QString &input, const QString &output, const OcrOptions &o,
                              const std::atomic<bool> *cancel, const Progress &progress);
+
+    // Look at the pages without writing anything: which ones would OCR fail on? Reads a sample of each page.
+    static OcrReport checkFile(const QString &input, const OcrOptions &o, const std::atomic<bool> *cancel,
+                               const Progress &progress);
 
     static QString defaultTessdata();
     static QStringList availableLanguages(const QString &tessdata);

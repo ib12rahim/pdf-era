@@ -6,6 +6,7 @@
 #include "SearchPane.h"
 #include "CommentPanes.h"
 #include "OcrDialog.h"
+#include "OcrReportDialog.h"
 #include "Icons.h"
 #include "Theme.h"
 #include "../platform/Platform.h"
@@ -90,10 +91,20 @@ MainWindow::MainWindow(QWidget *parent)
             return;
         }
         if (batch) {
+            const int bad = OcrReportDialog::attentionCount(r);
             QMessageBox::information(this, tr("Batch OCR"),
                                      tr("Recognised %1 page(s), skipped %2 page(s) that already had text.\n"
                                         "Results were saved next to the originals as *_OCR.pdf.\n%3")
-                                         .arg(r.pagesDone).arg(r.pagesSkipped).arg(r.error));
+                                         .arg(r.pagesDone).arg(r.pagesSkipped).arg(r.error)
+                                         + (bad ? tr("%n page(s) were not read well; the list follows.", nullptr, bad) : QString()));
+            showOcrReport(r, QString());
+            return;
+        }
+        if (r.checkOnly) {
+            if (!r.error.isEmpty())
+                QMessageBox::warning(this, tr("OCR"), tr("The pages could not be checked:\n%1").arg(r.error));
+            else
+                showOcrReport(r, m_ocrInput);
             return;
         }
         if (!r.error.isEmpty()) {
@@ -138,7 +149,10 @@ MainWindow::MainWindow(QWidget *parent)
                           .arg(r.wordsWritten);
         if (r.hiddenRemoved > 0)
             msg += QLatin1Char(' ') + tr("Hidden text of an earlier OCR was replaced.");
+        if (const int bad = OcrReportDialog::attentionCount(r))
+            msg += QLatin1Char(' ') + tr("%n page(s) were not read well.", nullptr, bad);
         statusBar()->showMessage(msg, 15000);
+        showOcrReport(r, finalPath);
     });
 
     QSettings st;
@@ -222,6 +236,9 @@ void MainWindow::buildActions()
     aOcr = act(tr("Recognize Text (OCR)"), QStringLiteral("ocr"), QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_O),
                tr("Make scanned pages searchable"));
     aBatchOcr = act(tr("Batch OCR Folder"), QStringLiteral("ocr-batch"), QKeySequence(), tr("OCR every PDF in a folder"));
+    aOcrReport = act(tr("OCR Page Report"), QStringLiteral("ocr-report"), QKeySequence(),
+                     tr("Pages the last OCR or page check could not read well, and why"));
+    aOcrReport->setEnabled(false);
 
     aFirst = act(tr("First Page"), QStringLiteral("first"), QKeySequence(Qt::CTRL | Qt::Key_Home));
     aPrev = act(tr("Previous Page"), QStringLiteral("prev"), QKeySequence(Qt::Key_Left));
@@ -306,6 +323,7 @@ void MainWindow::buildActions()
     });
     connect(aOcr, &QAction::triggered, this, &MainWindow::onOcr);
     connect(aBatchOcr, &QAction::triggered, this, &MainWindow::onBatchOcr);
+    connect(aOcrReport, &QAction::triggered, this, &MainWindow::onOcrReport);
     connect(aFirst, &QAction::triggered, this, [this] { if (auto v = currentView()) v->goToPage(0); });
     connect(aPrev, &QAction::triggered, this, [this] { if (auto v = currentView()) v->prevPage(); });
     connect(aNext, &QAction::triggered, this, [this] { if (auto v = currentView()) v->nextPage(); });
@@ -739,6 +757,7 @@ void MainWindow::buildRibbon()
     convert->beginGroup(tr("OCR"));
     convert->addLarge(aOcr);
     convert->addLarge(aBatchOcr);
+    convert->addLarge(aOcrReport);
     convert->finish();
 
     // Bookmarks.
@@ -1654,6 +1673,11 @@ void MainWindow::onSearchHit(const SearchHit &hit, const SearchOptions &opts)
 
 void MainWindow::onOcr()
 {
+    askOcr({});
+}
+
+void MainWindow::askOcr(const QVector<int> &pages)
+{
     DocTab *t = currentTab();
     if (!t || m_ocrCancelFlag)
         return;
@@ -1667,8 +1691,14 @@ void MainWindow::onOcr()
         return;
     }
     OcrDialog dlg(t->document()->pageCount(), t->view()->currentPage(), tessdata, this);
+    if (!pages.isEmpty())
+        dlg.setPages(pages);
     if (dlg.exec() != QDialog::Accepted)
         return;
+    if (dlg.checkOnly()) {
+        startOcrCheck(t->document()->path(), dlg.options());
+        return;
+    }
     startOcrJob(t->document()->path(), dlg.options(), dlg.saveAsNewFile(), t->view()->currentPage());
 }
 
@@ -1682,14 +1712,7 @@ void MainWindow::startOcrJob(const QString &input, const OcrOptions &o, bool new
                                    : fi.absolutePath() + QLatin1Char('/') + fi.completeBaseName() + QStringLiteral(".ocr-result.pdf");
     m_ocrCancelFlag = std::make_shared<std::atomic<bool>>(false);
     auto cancel = m_ocrCancelFlag;
-    m_ocrLabel->setText(tr("OCR: starting..."));
-    m_ocrLabel->show();
-    m_ocrProgress->setRange(0, 1000);
-    m_ocrProgress->setValue(0);
-    m_ocrProgress->show();
-    m_ocrCancel->show();
-    aOcr->setEnabled(false);
-    aBatchOcr->setEnabled(false);
+    beginOcrProgress(tr("OCR: starting..."), 1000);
     QPointer<MainWindow> self(this);
     m_ocrWatcher.setFuture(QtConcurrent::run([input, output, o, cancel, self]() {
         return OcrEngine::ocrFile(input, output, o, cancel.get(), [self](int i, int n, int pct, const QString &) {
@@ -1702,6 +1725,84 @@ void MainWindow::startOcrJob(const QString &input, const OcrOptions &o, bool new
             }, Qt::QueuedConnection);
         });
     }));
+}
+
+void MainWindow::beginOcrProgress(const QString &label, int range)
+{
+    m_ocrLabel->setText(label);
+    m_ocrLabel->show();
+    m_ocrProgress->setRange(0, range);
+    m_ocrProgress->setValue(0);
+    m_ocrProgress->show();
+    m_ocrCancel->show();
+    aOcr->setEnabled(false);
+    aBatchOcr->setEnabled(false);
+}
+
+// Look for pages that may fail, without changing the file.
+void MainWindow::startOcrCheck(const QString &input, const OcrOptions &o)
+{
+    m_ocrInput = input;
+    m_ocrCancelFlag = std::make_shared<std::atomic<bool>>(false);
+    auto cancel = m_ocrCancelFlag;
+    beginOcrProgress(tr("Checking pages..."), 1000);
+    QPointer<MainWindow> self(this);
+    m_ocrWatcher.setFuture(QtConcurrent::run([input, o, cancel, self]() {
+        return OcrEngine::checkFile(input, o, cancel.get(), [self](int i, int n, int, const QString &) {
+            QMetaObject::invokeMethod(qApp, [self, i, n] {
+                if (!self)
+                    return;
+                const int total = qMax(1, n);
+                self->m_ocrProgress->setValue(1000 * i / total);
+                self->m_ocrLabel->setText(tr("Checking page %1 of %2").arg(qMin(i + 1, total)).arg(total));
+            }, Qt::QueuedConnection);
+        });
+    }));
+}
+
+// Keep the page report; it opens by itself when a page needs attention, or when only a check was asked for.
+void MainWindow::showOcrReport(const OcrReport &r, const QString &file)
+{
+    if (r.pages.isEmpty())
+        return;
+    if (!m_ocrReport) {
+        m_ocrReport = new OcrReportDialog(this);
+        connect(m_ocrReport, &OcrReportDialog::pageActivated, this,
+                [this](const QString &path, int page, const QVector<QPolygonF> &areas) {
+                    if (!openFile(path, page))
+                        return;
+                    PageView *v = currentView();
+                    if (!v)
+                        return;
+                    QTimer::singleShot(0, v, [v, page, areas] { // a file just opened is laid out first
+                        v->setFitMode(PageView::FitPage);
+                        v->goToPage(page);
+                        v->setActiveHighlight(page, areas);
+                    });
+                });
+        connect(m_ocrReport, &OcrReportDialog::recognizeRequested, this,
+                [this](const QString &path, const QVector<int> &pages) {
+                    if (m_ocrCancelFlag) {
+                        QMessageBox::information(this, tr("OCR"), tr("OCR is still running."));
+                        return;
+                    }
+                    if (openFile(path))
+                        askOcr(pages);
+                });
+    }
+    m_ocrReport->setReport(r, file);
+    aOcrReport->setEnabled(true);
+    if (r.checkOnly || OcrReportDialog::attentionCount(r) > 0)
+        onOcrReport();
+}
+
+void MainWindow::onOcrReport()
+{
+    if (!m_ocrReport || !m_ocrReport->hasReport())
+        return;
+    m_ocrReport->show();
+    m_ocrReport->raise();
+    m_ocrReport->activateWindow();
 }
 
 void MainWindow::onBatchOcr()
@@ -1725,19 +1826,14 @@ void MainWindow::onBatchOcr()
     const QString tessdata = OcrEngine::defaultTessdata();
     OcrDialog dlg(1, 0, tessdata, this);
     dlg.setWindowTitle(tr("Batch OCR - %n file(s)", nullptr, files.size()));
+    dlg.hideCheck();
     if (dlg.exec() != QDialog::Accepted)
         return;
     OcrOptions o = dlg.options();
     o.pages.clear(); // whole files
     m_ocrCancelFlag = std::make_shared<std::atomic<bool>>(false);
     auto cancel = m_ocrCancelFlag;
-    m_ocrLabel->setText(tr("Batch OCR..."));
-    m_ocrLabel->show();
-    m_ocrProgress->setRange(0, files.size() * 100);
-    m_ocrProgress->show();
-    m_ocrCancel->show();
-    aOcr->setEnabled(false);
-    aBatchOcr->setEnabled(false);
+    beginOcrProgress(tr("Batch OCR..."), int(files.size()) * 100);
     m_ocrNewFile = true;
     m_ocrBatch = true;
     QPointer<MainWindow> self(this);
@@ -1755,6 +1851,10 @@ void MainWindow::onBatchOcr()
                                                   .arg(k + 1).arg(files.size()).arg(qMin(i + 1, qMax(1, n))).arg(n));
                 }, Qt::QueuedConnection);
             });
+            for (OcrPageResult p : std::as_const(r.pages)) {
+                p.file = r.output.isEmpty() ? files[k] : r.output;
+                total.pages << p;
+            }
             total.pagesDone += r.pagesDone;
             total.pagesSkipped += r.pagesSkipped;
             total.wordsWritten += r.wordsWritten;
